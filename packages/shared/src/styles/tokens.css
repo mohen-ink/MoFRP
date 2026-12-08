@@ -1,0 +1,92 @@
+:root {
+  --bg-canvas: #F8F8F6;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #F2F1EC;
+  --bg-hover: #ECEAE3;
+
+  --border-subtle: #E6E5E0;
+  --border-strong: #D4D2C9;
+
+  --text-primary: #18181B;
+  --text-secondary: #6B6B65;
+  --text-muted: #9A9991;
+
+  --accent-primary: #18181B;
+  --accent-primary-hover: #2E2E32;
+  --accent-primary-fg: #FAFAF9;
+
+  --status-ok: #15803D;
+  --status-ok-bg: #ECFDF3;
+  --status-warn: #B45309;
+  --status-warn-bg: #FEF3C7;
+  --status-err: #B91C1C;
+  --status-err-bg: #FEF2F2;
+  --status-muted: #71717A;
+  --status-muted-bg: #F4F4F5;
+
+  --chart-in: #15803D;
+  --chart-out: #18181B;
+}
+
+.dark {
+  --bg-canvas: #0F0F10;
+  --bg-surface: #171719;
+  --bg-subtle: #1F1F22;
+  --bg-hover: #26262A;
+
+  --border-subtle: #262629;
+  --border-strong: #36363B;
+
+  --text-primary: #F4F4F2;
+  --text-secondary: #A1A19B;
+  --text-muted: #6E6E68;
+
+  --accent-primary: #F4F4F2;
+  --accent-primary-hover: #E2E2DE;
+  --accent-primary-fg: #111113;
+
+  --status-ok: #4ADE80;
+  --status-ok-bg: #11281B;
+  --status-warn: #FBBF24;
+  --status-warn-bg: #2B1F0B;
+  --status-err: #F87171;
+  --status-err-bg: #2C1214;
+  --status-muted: #A1A1AA;
+  --status-muted-bg: #27272A;
+
+  --chart-in: #4ADE80;
+  --chart-out: #E4E4E0;
+}
+
+* {
+  box-sizing: border-box;
+  border-color: var(--border-subtle);
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.font-mono-num {
+  font-family: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 3px;
+}

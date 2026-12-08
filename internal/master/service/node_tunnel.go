@@ -1,0 +1,634 @@
+package service
+
+import (
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/fatedier/frp/pkg/config/types"
+
+	"mofrp/internal/master/store"
+	"mofrp/pkg/crypto"
+	"mofrp/pkg/protocol"
+)
+
+var subdomainRegex = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$`)
+
+var supportedProtocols = map[string]bool{
+	"tcp":   true,
+	"udp":   true,
+	"http":  true,
+	"https": true,
+}
+
+// --- Node Management ---
+
+type NodeInput struct {
+	Name           string `json:"name"`
+	Host           string `json:"host"`
+	BindPort       int    `json:"bind_port"`
+	VhostHTTPPort  int    `json:"vhost_http_port"`
+	VhostHTTPSPort int    `json:"vhost_https_port"`
+	SubDomainHost  string `json:"subdomain_host"`
+	AllowPorts     string `json:"allow_ports"`
+	AllowProtocols string `json:"allow_protocols"`
+	IsPublic       *bool  `json:"is_public"`
+	Description    string `json:"description"`
+}
+
+func (s *MasterService) CreateNode(actorID uint, actorName string, in NodeInput, ip string) (*store.Node, string, error) {
+	if strings.TrimSpace(in.Name) == "" || strings.TrimSpace(in.Host) == "" {
+		return nil, "", fmt.Errorf("%w: name and host are required", ErrBadRequest)
+	}
+	if in.BindPort <= 0 {
+		in.BindPort = 7000
+	}
+	if in.AllowPorts == "" {
+		in.AllowPorts = "10000-20000"
+	}
+	if _, err := types.NewPortsRangeSliceFromString(in.AllowPorts); err != nil {
+		return nil, "", fmt.Errorf("%w: invalid allow_ports format: %v", ErrBadRequest, err)
+	}
+	if in.AllowProtocols == "" {
+		in.AllowProtocols = "tcp,udp,http,https"
+	}
+	isPublic := true
+	if in.IsPublic != nil {
+		isPublic = *in.IsPublic
+	}
+
+	plainSecret, err := crypto.RandomHex(24)
+	if err != nil {
+		return nil, "", err
+	}
+	sharedToken, err := crypto.RandomHex(24)
+	if err != nil {
+		return nil, "", err
+	}
+
+	node := store.Node{
+		Name:           strings.TrimSpace(in.Name),
+		Host:           strings.TrimSpace(in.Host),
+		BindPort:       in.BindPort,
+		VhostHTTPPort:  in.VhostHTTPPort,
+		VhostHTTPSPort: in.VhostHTTPSPort,
+		SubDomainHost:  strings.ToLower(strings.TrimSpace(in.SubDomainHost)),
+		AllowPorts:     strings.TrimSpace(in.AllowPorts),
+		AllowProtocols: normalizeProtocols(in.AllowProtocols),
+		SecretHash:     crypto.SHA256Hex(plainSecret),
+		SharedToken:    sharedToken,
+		IsPublic:       isPublic,
+		Description:    strings.TrimSpace(in.Description),
+		Status:         store.NodeStatusOffline,
+	}
+	if err := s.Store.DB.Create(&node).Error; err != nil {
+		return nil, "", fmt.Errorf("%w: %v", ErrConflict, err)
+	}
+	s.Store.AddAudit(actorID, actorName, "node.create", node.Name, fmt.Sprintf("host=%s bind=%d", node.Host, node.BindPort), ip)
+	return &node, plainSecret, nil
+}
+
+func (s *MasterService) UpdateNode(actorID uint, actorName string, nodeID uint, in NodeInput, ip string) (*store.Node, error) {
+	var node store.Node
+	if err := s.Store.DB.First(&node, nodeID).Error; err != nil {
+		return nil, ErrNotFound
+	}
+	if strings.TrimSpace(in.Name) != "" {
+		node.Name = strings.TrimSpace(in.Name)
+	}
+	if strings.TrimSpace(in.Host) != "" {
+		node.Host = strings.TrimSpace(in.Host)
+	}
+	if in.BindPort > 0 {
+		node.BindPort = in.BindPort
+	}
+	node.VhostHTTPPort = in.VhostHTTPPort
+	node.VhostHTTPSPort = in.VhostHTTPSPort
+	node.SubDomainHost = strings.ToLower(strings.TrimSpace(in.SubDomainHost))
+	if strings.TrimSpace(in.AllowPorts) != "" {
+		if _, err := types.NewPortsRangeSliceFromString(in.AllowPorts); err != nil {
+			return nil, fmt.Errorf("%w: invalid allow_ports: %v", ErrBadRequest, err)
+		}
+		node.AllowPorts = strings.TrimSpace(in.AllowPorts)
+	}
+	if strings.TrimSpace(in.AllowProtocols) != "" {
+		node.AllowProtocols = normalizeProtocols(in.AllowProtocols)
+	}
+	if in.IsPublic != nil {
+		node.IsPublic = *in.IsPublic
+	}
+	node.Description = strings.TrimSpace(in.Description)
+
+	if err := s.Store.DB.Save(&node).Error; err != nil {
+		return nil, err
+	}
+	_ = s.PushNodeConfig(node.ID)
+	s.Store.AddAudit(actorID, actorName, "node.update", node.Name, fmt.Sprintf("bind=%d allow=%s", node.BindPort, node.AllowPorts), ip)
+	return &node, nil
+}
+
+func (s *MasterService) ResetNodeSecret(actorID uint, actorName string, nodeID uint, ip string) (string, error) {
+	var node store.Node
+	if err := s.Store.DB.First(&node, nodeID).Error; err != nil {
+		return "", ErrNotFound
+	}
+	plainSecret, err := crypto.RandomHex(24)
+	if err != nil {
+		return "", err
+	}
+	if err := s.Store.DB.Model(&node).Update("secret_hash", crypto.SHA256Hex(plainSecret)).Error; err != nil {
+		return "", err
+	}
+	s.Store.AddAudit(actorID, actorName, "node.reset_secret", node.Name, "node secret rotated", ip)
+	return plainSecret, nil
+}
+
+func (s *MasterService) PushNodeConfig(nodeID uint) error {
+	var node store.Node
+	if err := s.Store.DB.First(&node, nodeID).Error; err != nil {
+		return err
+	}
+	payload := protocol.NodeConfigPayload{
+		ConfigHash:     computeNodeConfigHash(&node),
+		NodeID:         node.ID,
+		Name:           node.Name,
+		Host:           node.Host,
+		BindPort:       node.BindPort,
+		VhostHTTPPort:  node.VhostHTTPPort,
+		VhostHTTPSPort: node.VhostHTTPSPort,
+		SubDomainHost:  node.SubDomainHost,
+		AllowPorts:     node.AllowPorts,
+		AllowProtocols: node.AllowProtocols,
+		SharedToken:    node.SharedToken,
+	}
+	return s.Hub.SendToNode(node.ID, protocol.TypeNodeConfigPush, payload)
+}
+
+func (s *MasterService) UserCanAccessNode(user *store.User, node *store.Node) bool {
+	if user.Role == store.RoleAdmin || node.IsPublic {
+		return true
+	}
+	var cnt int64
+	s.Store.DB.Model(&store.UserNodePermission{}).
+		Where("user_id = ? AND node_id = ?", user.ID, node.ID).Count(&cnt)
+	return cnt > 0
+}
+
+func (s *MasterService) ListAccessibleNodes(user *store.User) ([]store.Node, error) {
+	var nodes []store.Node
+	if user.Role == store.RoleAdmin {
+		if err := s.Store.DB.Order("id asc").Find(&nodes).Error; err != nil {
+			return nil, err
+		}
+		return nodes, nil
+	}
+	var permittedIDs []uint
+	s.Store.DB.Model(&store.UserNodePermission{}).Where("user_id = ?", user.ID).Pluck("node_id", &permittedIDs)
+	q := s.Store.DB.Order("id asc")
+	if len(permittedIDs) > 0 {
+		q = q.Where("is_public = ? OR id IN ?", true, permittedIDs)
+	} else {
+		q = q.Where("is_public = ?", true)
+	}
+	if err := q.Find(&nodes).Error; err != nil {
+		return nil, err
+	}
+	return nodes, nil
+}
+
+// --- Tunnel Management ---
+
+type TunnelInput struct {
+	ClientID           uint   `json:"client_id"`
+	NodeID             uint   `json:"node_id"`
+	Name               string `json:"name"`
+	Protocol           string `json:"protocol"`
+	LocalIP            string `json:"local_ip"`
+	LocalPort          int    `json:"local_port"`
+	RemotePort         int    `json:"remote_port"` // 0 for auto-alloc on TCP/UDP
+	SubDomain          string `json:"subdomain"`
+	BandwidthLimitMbps int    `json:"bandwidth_limit_mbps"`
+	Enabled            *bool  `json:"enabled"`
+}
+
+func (s *MasterService) CreateTunnel(actor *store.User, in TunnelInput, ip string) (*store.Tunnel, error) {
+	in.Name = strings.TrimSpace(in.Name)
+	in.Protocol = strings.ToLower(strings.TrimSpace(in.Protocol))
+	in.LocalIP = strings.TrimSpace(in.LocalIP)
+	in.SubDomain = strings.ToLower(strings.TrimSpace(in.SubDomain))
+	if in.LocalIP == "" {
+		in.LocalIP = "127.0.0.1"
+	}
+	if in.Name == "" {
+		return nil, fmt.Errorf("%w: tunnel name required", ErrBadRequest)
+	}
+	if !supportedProtocols[in.Protocol] {
+		return nil, fmt.Errorf("%w: unsupported protocol %q (supported: tcp, udp, http, https)", ErrBadRequest, in.Protocol)
+	}
+	if in.LocalPort < 1 || in.LocalPort > 65535 {
+		return nil, fmt.Errorf("%w: local_port must be 1-65535", ErrBadRequest)
+	}
+
+	// Verify client ownership
+	var client store.Client
+	if err := s.Store.DB.First(&client, in.ClientID).Error; err != nil {
+		return nil, fmt.Errorf("%w: client not found", ErrNotFound)
+	}
+	if actor.Role != store.RoleAdmin && client.UserID != actor.ID {
+		return nil, ErrForbidden
+	}
+
+	// Load tunnel owner (client owner)
+	var owner store.User
+	if err := s.Store.DB.First(&owner, client.UserID).Error; err != nil {
+		return nil, ErrNotFound
+	}
+	if owner.MaxTunnels > 0 {
+		var count int64
+		s.Store.DB.Model(&store.Tunnel{}).Where("user_id = ?", owner.ID).Count(&count)
+		if int(count) >= owner.MaxTunnels {
+			return nil, fmt.Errorf("%w: max tunnels limit (%d) reached", ErrQuotaExceeded, owner.MaxTunnels)
+		}
+	}
+
+	// Verify node & protocol permissions
+	var node store.Node
+	if err := s.Store.DB.First(&node, in.NodeID).Error; err != nil {
+		return nil, fmt.Errorf("%w: node not found", ErrNotFound)
+	}
+	if !s.UserCanAccessNode(&owner, &node) {
+		return nil, fmt.Errorf("%w: no access to selected node", ErrForbidden)
+	}
+	if !nodeAllowsProtocol(&node, in.Protocol) {
+		return nil, fmt.Errorf("%w: node %q does not allow protocol %s", ErrBadRequest, node.Name, in.Protocol)
+	}
+
+	// Validate remote_port or wildcard subdomain
+	if in.Protocol == "tcp" || in.Protocol == "udp" {
+		in.SubDomain = ""
+		port, err := s.validateOrAllocatePort(&node, in.RemotePort, 0)
+		if err != nil {
+			return nil, err
+		}
+		in.RemotePort = port
+	} else {
+		in.RemotePort = 0
+		if err := s.validateSubdomain(&node, in.SubDomain, 0); err != nil {
+			return nil, err
+		}
+	}
+
+	// Clamp bandwidth limit to user quota if set
+	bw := in.BandwidthLimitMbps
+	if bw < 0 {
+		bw = 0
+	}
+	if owner.MaxBandwidthMbps > 0 && (bw == 0 || bw > owner.MaxBandwidthMbps) {
+		bw = owner.MaxBandwidthMbps
+	}
+
+	enabled := true
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	}
+
+	tunnel := store.Tunnel{
+		UserID:             owner.ID,
+		ClientID:           client.ID,
+		NodeID:             node.ID,
+		Name:               in.Name,
+		ProxyName:          "tmp_" + mustRandHex(8),
+		Protocol:           in.Protocol,
+		LocalIP:            in.LocalIP,
+		LocalPort:          in.LocalPort,
+		RemotePort:         in.RemotePort,
+		SubDomain:          in.SubDomain,
+		BandwidthLimitMbps: bw,
+		Enabled:            enabled,
+		RunStatus:          store.TunnelRunStopped,
+	}
+	if err := s.Store.DB.Create(&tunnel).Error; err != nil {
+		return nil, err
+	}
+	tunnel.ProxyName = protocol.FormatTunnelProxyName(tunnel.ID)
+	if err := s.Store.DB.Model(&tunnel).Update("proxy_name", tunnel.ProxyName).Error; err != nil {
+		return nil, err
+	}
+
+	_ = s.SyncClientTunnels(client.ID)
+	s.Store.AddAudit(actor.ID, actor.Username, "tunnel.create", tunnel.ProxyName,
+		fmt.Sprintf("%s %s:%d -> node#%d port=%d sub=%s", tunnel.Protocol, tunnel.LocalIP, tunnel.LocalPort, tunnel.NodeID, tunnel.RemotePort, tunnel.SubDomain), ip)
+	return &tunnel, nil
+}
+
+func (s *MasterService) UpdateTunnel(actor *store.User, tunnelID uint, in TunnelInput, ip string) (*store.Tunnel, error) {
+	var tunnel store.Tunnel
+	if err := s.Store.DB.First(&tunnel, tunnelID).Error; err != nil {
+		return nil, ErrNotFound
+	}
+	if actor.Role != store.RoleAdmin && tunnel.UserID != actor.ID {
+		return nil, ErrForbidden
+	}
+
+	oldClientID := tunnel.ClientID
+	oldNodeID := tunnel.NodeID
+
+	if strings.TrimSpace(in.Name) != "" {
+		tunnel.Name = strings.TrimSpace(in.Name)
+	}
+	if strings.TrimSpace(in.LocalIP) != "" {
+		tunnel.LocalIP = strings.TrimSpace(in.LocalIP)
+	}
+	if in.LocalPort >= 1 && in.LocalPort <= 65535 {
+		tunnel.LocalPort = in.LocalPort
+	}
+	if in.Protocol != "" {
+		p := strings.ToLower(strings.TrimSpace(in.Protocol))
+		if !supportedProtocols[p] {
+			return nil, fmt.Errorf("%w: unsupported protocol", ErrBadRequest)
+		}
+		tunnel.Protocol = p
+	}
+	if in.ClientID > 0 && in.ClientID != tunnel.ClientID {
+		var c store.Client
+		if err := s.Store.DB.First(&c, in.ClientID).Error; err != nil {
+			return nil, fmt.Errorf("%w: client not found", ErrNotFound)
+		}
+		if actor.Role != store.RoleAdmin && c.UserID != actor.ID {
+			return nil, ErrForbidden
+		}
+		tunnel.ClientID = c.ID
+	}
+	if in.NodeID > 0 {
+		tunnel.NodeID = in.NodeID
+	}
+
+	var owner store.User
+	if err := s.Store.DB.First(&owner, tunnel.UserID).Error; err != nil {
+		return nil, ErrNotFound
+	}
+	var node store.Node
+	if err := s.Store.DB.First(&node, tunnel.NodeID).Error; err != nil {
+		return nil, fmt.Errorf("%w: node not found", ErrNotFound)
+	}
+	if !s.UserCanAccessNode(&owner, &node) {
+		return nil, fmt.Errorf("%w: no access to selected node", ErrForbidden)
+	}
+	if !nodeAllowsProtocol(&node, tunnel.Protocol) {
+		return nil, fmt.Errorf("%w: node does not allow protocol %s", ErrBadRequest, tunnel.Protocol)
+	}
+
+	if tunnel.Protocol == "tcp" || tunnel.Protocol == "udp" {
+		targetPort := in.RemotePort
+		if targetPort == 0 {
+			targetPort = tunnel.RemotePort
+		}
+		port, err := s.validateOrAllocatePort(&node, targetPort, tunnel.ID)
+		if err != nil {
+			return nil, err
+		}
+		tunnel.RemotePort = port
+		tunnel.SubDomain = ""
+	} else {
+		sub := strings.ToLower(strings.TrimSpace(in.SubDomain))
+		if sub == "" {
+			sub = tunnel.SubDomain
+		}
+		if err := s.validateSubdomain(&node, sub, tunnel.ID); err != nil {
+			return nil, err
+		}
+		tunnel.SubDomain = sub
+		tunnel.RemotePort = 0
+	}
+
+	if in.BandwidthLimitMbps >= 0 {
+		bw := in.BandwidthLimitMbps
+		if owner.MaxBandwidthMbps > 0 && (bw == 0 || bw > owner.MaxBandwidthMbps) {
+			bw = owner.MaxBandwidthMbps
+		}
+		tunnel.BandwidthLimitMbps = bw
+	}
+	if in.Enabled != nil {
+		tunnel.Enabled = *in.Enabled
+	}
+
+	if err := s.Store.DB.Save(&tunnel).Error; err != nil {
+		return nil, err
+	}
+
+	if !tunnel.Enabled || oldNodeID != tunnel.NodeID || oldClientID != tunnel.ClientID {
+		s.Hub.KickProxy(oldNodeID, protocol.FormatClientUserKey(oldClientID)+"."+tunnel.ProxyName, "tunnel updated or disabled")
+	}
+	_ = s.SyncClientTunnels(tunnel.ClientID)
+	if oldClientID != tunnel.ClientID {
+		_ = s.SyncClientTunnels(oldClientID)
+	}
+	s.Store.AddAudit(actor.ID, actor.Username, "tunnel.update", tunnel.ProxyName,
+		fmt.Sprintf("enabled=%v node#%d port=%d sub=%s", tunnel.Enabled, tunnel.NodeID, tunnel.RemotePort, tunnel.SubDomain), ip)
+	return &tunnel, nil
+}
+
+func (s *MasterService) DeleteTunnel(actor *store.User, tunnelID uint, ip string) error {
+	var tunnel store.Tunnel
+	if err := s.Store.DB.First(&tunnel, tunnelID).Error; err != nil {
+		return ErrNotFound
+	}
+	if actor.Role != store.RoleAdmin && tunnel.UserID != actor.ID {
+		return ErrForbidden
+	}
+	if err := s.Store.DB.Delete(&tunnel).Error; err != nil {
+		return err
+	}
+	s.Hub.KickProxy(tunnel.NodeID, protocol.FormatClientUserKey(tunnel.ClientID)+"."+tunnel.ProxyName, "tunnel deleted")
+	_ = s.SyncClientTunnels(tunnel.ClientID)
+	s.Store.AddAudit(actor.ID, actor.Username, "tunnel.delete", tunnel.ProxyName, tunnel.Name, ip)
+	return nil
+}
+
+// SyncClientTunnels pushes the complete enabled tunnel list to an online client for in-memory hot reload.
+func (s *MasterService) SyncClientTunnels(clientID uint) error {
+	if !s.Hub.IsClientOnline(clientID) {
+		return nil
+	}
+	var client store.Client
+	if err := s.Store.DB.First(&client, clientID).Error; err != nil {
+		return err
+	}
+	var user store.User
+	if err := s.Store.DB.First(&user, client.UserID).Error; err != nil {
+		return err
+	}
+
+	var tunnels []store.Tunnel
+	if user.Status == store.UserStatusActive && (user.TrafficQuotaBytes <= 0 || user.TrafficUsedBytes < user.TrafficQuotaBytes) {
+		s.Store.DB.Preload("Node").
+			Where("client_id = ? AND enabled = ?", clientID, true).
+			Order("id asc").
+			Find(&tunnels)
+	}
+
+	specs := make([]protocol.TunnelSpec, 0, len(tunnels))
+	for _, t := range tunnels {
+		if t.Node == nil || t.Node.Status != store.NodeStatusOnline {
+			// Still send specs for offline nodes? Better only active/configured nodes so client shows accurate target
+			if t.Node == nil {
+				continue
+			}
+		}
+		bw := effectiveBandwidthMbps(&user, &t)
+		specs = append(specs, protocol.TunnelSpec{
+			ID:                 t.ID,
+			Name:               t.Name,
+			ProxyName:          t.ProxyName,
+			NodeID:             t.NodeID,
+			NodeName:           t.Node.Name,
+			NodeHost:           t.Node.Host,
+			NodeBindPort:       t.Node.BindPort,
+			NodeVhostHTTPPort:  t.Node.VhostHTTPPort,
+			NodeVhostHTTPSPort: t.Node.VhostHTTPSPort,
+			NodeSubDomainHost:  t.Node.SubDomainHost,
+			Protocol:           t.Protocol,
+			LocalIP:            t.LocalIP,
+			LocalPort:          t.LocalPort,
+			RemotePort:         t.RemotePort,
+			SubDomain:          t.SubDomain,
+			BandwidthLimitMbps: bw,
+			Enabled:            t.Enabled,
+		})
+	}
+
+	return s.Hub.SendToClient(clientID, protocol.TypeSyncTunnels, protocol.SyncTunnelsPayload{
+		Revision: s.Hub.NextRevision(),
+		Tunnels:  specs,
+	})
+}
+
+func (s *MasterService) validateOrAllocatePort(node *store.Node, desired int, excludeTunnelID uint) (int, error) {
+	ranges, err := types.NewPortsRangeSliceFromString(node.AllowPorts)
+	if err != nil || len(ranges) == 0 {
+		return 0, fmt.Errorf("%w: node allow_ports is invalid", ErrBadRequest)
+	}
+
+	var usedPorts []int
+	q := s.Store.DB.Model(&store.Tunnel{}).Where("node_id = ? AND remote_port > 0", node.ID)
+	if excludeTunnelID > 0 {
+		q = q.Where("id != ?", excludeTunnelID)
+	}
+	q.Pluck("remote_port", &usedPorts)
+	usedSet := make(map[int]bool, len(usedPorts))
+	for _, p := range usedPorts {
+		usedSet[p] = true
+	}
+
+	if desired > 0 {
+		if !portInRanges(desired, ranges) {
+			return 0, fmt.Errorf("%w: port %d is outside node allowed range (%s)", ErrBadRequest, desired, node.AllowPorts)
+		}
+		if usedSet[desired] {
+			return 0, fmt.Errorf("%w: port %d is already in use on node %q", ErrConflict, desired, node.Name)
+		}
+		return desired, nil
+	}
+
+	// Auto-allocate first free port in allowed ranges
+	for _, r := range ranges {
+		if r.Single > 0 {
+			if !usedSet[r.Single] {
+				return r.Single, nil
+			}
+			continue
+		}
+		for p := r.Start; p <= r.End; p++ {
+			if !usedSet[p] {
+				return p, nil
+			}
+		}
+	}
+	return 0, fmt.Errorf("%w: no available ports on node %q", ErrConflict, node.Name)
+}
+
+func (s *MasterService) validateSubdomain(node *store.Node, sub string, excludeTunnelID uint) error {
+	if node.SubDomainHost == "" {
+		return fmt.Errorf("%w: node %q has no wildcard subdomain_host configured", ErrBadRequest, node.Name)
+	}
+	if !subdomainRegex.MatchString(sub) {
+		return fmt.Errorf("%w: subdomain must be 1-32 lowercase alphanumeric/hyphen chars", ErrBadRequest)
+	}
+	settings, err := s.Store.GetSettings()
+	if err == nil && settings.ReservedSubdomains != "" {
+		for _, r := range strings.Split(settings.ReservedSubdomains, ",") {
+			if strings.EqualFold(strings.TrimSpace(r), sub) {
+				return fmt.Errorf("%w: subdomain %q is reserved", ErrBadRequest, sub)
+			}
+		}
+	}
+	var cnt int64
+	q := s.Store.DB.Model(&store.Tunnel{}).Where("node_id = ? AND subdomain = ?", node.ID, sub)
+	if excludeTunnelID > 0 {
+		q = q.Where("id != ?", excludeTunnelID)
+	}
+	q.Count(&cnt)
+	if cnt > 0 {
+		return fmt.Errorf("%w: subdomain %q is already taken on node %q", ErrConflict, sub, node.Name)
+	}
+	return nil
+}
+
+func portInRanges(port int, ranges []types.PortsRange) bool {
+	for _, r := range ranges {
+		if r.Single > 0 && r.Single == port {
+			return true
+		}
+		if r.Start > 0 && port >= r.Start && port <= r.End {
+			return true
+		}
+	}
+	return false
+}
+
+func nodeAllowsProtocol(node *store.Node, proto string) bool {
+	for _, p := range strings.Split(node.AllowProtocols, ",") {
+		if strings.EqualFold(strings.TrimSpace(p), proto) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeProtocols(raw string) string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, part := range strings.Split(raw, ",") {
+		p := strings.ToLower(strings.TrimSpace(part))
+		if supportedProtocols[p] && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		return "tcp,udp,http,https"
+	}
+	return strings.Join(out, ",")
+}
+
+func effectiveBandwidthMbps(user *store.User, tunnel *store.Tunnel) int {
+	if user.MaxBandwidthMbps > 0 && tunnel.BandwidthLimitMbps > 0 {
+		if tunnel.BandwidthLimitMbps < user.MaxBandwidthMbps {
+			return tunnel.BandwidthLimitMbps
+		}
+		return user.MaxBandwidthMbps
+	}
+	if tunnel.BandwidthLimitMbps > 0 {
+		return tunnel.BandwidthLimitMbps
+	}
+	return user.MaxBandwidthMbps
+}
+
+func mustRandHex(n int) string {
+	s, err := crypto.RandomHex(n)
+	if err != nil {
+		return strconv.FormatInt(123456, 10)
+	}
+	return s
+}

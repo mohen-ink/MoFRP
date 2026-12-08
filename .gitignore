@@ -1,0 +1,34 @@
+# Binaries and build outputs
+bin/
+dist/
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Archives (keep local pre-downloaded packages untracked)
+*.tar.gz
+*.zip
+
+# Runtime data & databases
+data/
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.local
+
+# Node / Frontend
+node_modules/
+apps/web/dist/
+apps/desktop/dist/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/binaries/
+internal/master/api/webui_dist/*
+!internal/master/api/webui_dist/.gitkeep
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

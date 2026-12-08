@@ -1,0 +1,18 @@
+[Unit]
+Description=MoFRP Edge Node (In-Memory frp/server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/mofrp
+Environment=MOFRP_MASTER=https://panel.example.com
+Environment=MOFRP_NODE_ID=1
+Environment=MOFRP_NODE_SECRET=PASTE_SECRET_FROM_WEB_CONSOLE
+ExecStart=/opt/mofrp/mofrp-node
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

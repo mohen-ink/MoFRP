@@ -1,0 +1,194 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/term"
+
+	"mofrp/internal/client"
+	"mofrp/pkg/crypto"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		runHeadless(os.Args[1:])
+		return
+	}
+
+	switch os.Args[1] {
+	case "login":
+		cmdLogin(os.Args[2:])
+	case "run":
+		runHeadless(os.Args[2:])
+	case "status":
+		cmdStatus(os.Args[2:])
+	case "logout":
+		cmdLogout(os.Args[2:])
+	case "sidecar":
+		cmdSidecar(os.Args[2:])
+	default:
+		if strings.HasPrefix(os.Args[1], "-") {
+			runHeadless(os.Args[1:])
+			return
+		}
+		fmt.Println("Usage: mofrp-client <login|run|status|logout|sidecar> [flags]")
+		os.Exit(1)
+	}
+}
+
+func cmdLogin(args []string) {
+	fs := flag.NewFlagSet("login", flag.ExitOnError)
+	master := fs.String("master", "http://127.0.0.1:7500", "Master server URL")
+	user := fs.String("username", "", "Account username")
+	pass := fs.String("password", "", "Account password (prompted if omitted)")
+	device := fs.String("device", "", "Device display name")
+	clientID := fs.Uint("client-id", 0, "Reuse existing client device ID")
+	sessionPath := fs.String("session", client.DefaultSessionPath(), "Session storage path")
+	_ = fs.Parse(args)
+
+	reader := bufio.NewReader(os.Stdin)
+	if *user == "" {
+		fmt.Print("Username: ")
+		line, _ := reader.ReadString('\n')
+		*user = strings.TrimSpace(line)
+	}
+	if *pass == "" {
+		fmt.Print("Password: ")
+		if term.IsTerminal(int(os.Stdin.Fd())) {
+			b, err := term.ReadPassword(int(os.Stdin.Fd()))
+			fmt.Println()
+			if err != nil {
+				log.Fatalf("read password failed: %v", err)
+			}
+			*pass = string(b)
+		} else {
+			line, _ := reader.ReadString('\n')
+			*pass = strings.TrimSpace(line)
+		}
+	}
+
+	var prevUID string
+	if old, err := client.LoadSession(*sessionPath); err == nil {
+		prevUID = old.DeviceUID
+	}
+	sess, err := client.LoginWithPassword(*master, *user, *pass, *device, prevUID, *clientID)
+	if err != nil {
+		log.Fatalf("[client] login failed: %v", err)
+	}
+	if err := client.SaveSession(*sessionPath, sess); err != nil {
+		log.Fatalf("[client] save session failed: %v", err)
+	}
+	fmt.Printf("Logged in successfully! user=%s device=#%d (%s)\nRun `mofrp-client run` to start tunnels.\n",
+		sess.Username, sess.ClientID, sess.DeviceName)
+}
+
+func runHeadless(args []string) {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	sessionPath := fs.String("session", client.DefaultSessionPath(), "Session storage path")
+	_ = fs.Parse(args)
+
+	eng := client.NewEngine(*sessionPath)
+	if !eng.HasSession() {
+		log.Fatalf("[client] no session found at %s; run `mofrp-client login` first", *sessionPath)
+	}
+	eng.Start()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	<-sigCh
+	eng.Stop()
+}
+
+func cmdStatus(args []string) {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	sessionPath := fs.String("session", client.DefaultSessionPath(), "Session storage path")
+	_ = fs.Parse(args)
+
+	sess, err := client.LoadSession(*sessionPath)
+	if err != nil {
+		fmt.Printf("Not logged in (%v)\n", err)
+		return
+	}
+	fmt.Printf("Master: %s\nUser:   %s (%s)\nDevice: #%d %s (uid=%s)\n",
+		sess.MasterURL, sess.Username, sess.Role, sess.ClientID, sess.DeviceName, sess.DeviceUID)
+}
+
+func cmdLogout(args []string) {
+	fs := flag.NewFlagSet("logout", flag.ExitOnError)
+	sessionPath := fs.String("session", client.DefaultSessionPath(), "Session storage path")
+	_ = fs.Parse(args)
+	if err := client.ClearSession(*sessionPath); err != nil {
+		log.Fatalf("logout failed: %v", err)
+	}
+	fmt.Println("Logged out.")
+}
+
+// cmdSidecar runs mofrp-client as a managed Tauri v2 sidecar with an authenticated loopback IPC port.
+// On startup, it reads a single-line JSON handshake or secret from stdin (or generates one),
+// prints {"addr":"127.0.0.1:PORT","secret":"..."} to stdout, and exits cleanly when stdin closes.
+func cmdSidecar(args []string) {
+	fs := flag.NewFlagSet("sidecar", flag.ExitOnError)
+	port := fs.Int("ipc-port", 0, "Loopback IPC port (0 = ephemeral)")
+	sessionPath := fs.String("session", client.DefaultSessionPath(), "Session storage path")
+	secretFlag := fs.String("ipc-secret", "", "Optional pre-shared IPC secret")
+	_ = fs.Parse(args)
+
+	secret := *secretFlag
+	if secret == "" {
+		secret = os.Getenv("MOFRP_IPC_SECRET")
+	}
+	if secret == "" {
+		secret, _ = crypto.RandomHex(24)
+	}
+
+	eng := client.NewEngine(*sessionPath)
+	if eng.HasSession() {
+		eng.Start()
+	}
+
+	ipcSrv, err := client.StartIPCServer(eng, *port, secret)
+	if err != nil {
+		log.Fatalf("[sidecar] start ipc server failed: %v", err)
+	}
+
+	// Emit single-line machine-readable ready banner for Tauri Rust host
+	ready, _ := json.Marshal(map[string]string{
+		"event": "ready",
+		"addr":  ipcSrv.Addr(),
+		"token": secret,
+	})
+	fmt.Println(string(ready))
+
+	// Exit automatically if parent Tauri process terminates (stdin EOF) or signal arrives
+	exitCh := make(chan struct{})
+	go func() {
+		scanner := bufio.NewScanner(os.Stdin)
+		for scanner.Scan() {
+			// Ignore keepalive lines from parent
+		}
+		close(exitCh)
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	select {
+	case <-exitCh:
+	case <-sigCh:
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = ipcSrv.Shutdown(ctx)
+	eng.Stop()
+}

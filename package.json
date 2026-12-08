@@ -1,0 +1,17 @@
+{
+  "name": "mofrp-workspace",
+  "private": true,
+  "workspaces": [
+    "packages/shared",
+    "apps/web",
+    "apps/desktop"
+  ],
+  "scripts": {
+    "dev:web": "npm --workspace @mofrp/web run dev",
+    "build:web": "npm --workspace @mofrp/web run build",
+    "typecheck:web": "npm --workspace @mofrp/web run typecheck",
+    "dev:desktop": "npm --workspace @mofrp/desktop run tauri dev",
+    "build:desktop": "npm --workspace @mofrp/desktop run build",
+    "typecheck:desktop": "npm --workspace @mofrp/desktop run typecheck"
+  }
+}

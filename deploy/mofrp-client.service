@@ -1,0 +1,16 @@
+[Unit]
+Description=MoFRP Headless Client (In-Memory frp/client)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/mofrp
+# First run once interactively: /opt/mofrp/mofrp-client login --master https://panel.example.com --session /opt/mofrp/session.json
+ExecStart=/opt/mofrp/mofrp-client run --session /opt/mofrp/session.json
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

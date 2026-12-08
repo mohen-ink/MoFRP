@@ -1,0 +1,192 @@
+package e2e
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"mofrp/internal/client"
+	"mofrp/internal/master/api"
+	"mofrp/internal/master/hub"
+	"mofrp/internal/master/service"
+	"mofrp/internal/master/store"
+	"mofrp/internal/node"
+)
+
+func pickFreePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("pickFreePort: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func TestEndToEndMasterNodeClient(t *testing.T) {
+	// 1. Start Master server with SQLite in-memory and short 2s grace period for fast verification
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if _, _, err := st.EnsureAdmin("admin", "admin12345"); err != nil {
+		t.Fatalf("ensure admin: %v", err)
+	}
+	var admin store.User
+	st.DB.Where("username = ?", "admin").First(&admin)
+
+	h := hub.NewHub("e2e-token-secret", 2*time.Second)
+	svc := service.NewMasterService(st, h, "e2e-jwt-secret")
+	srv := api.NewServer(svc, true)
+	masterHTTP := httptest.NewServer(srv.Engine())
+	defer masterHTTP.Close()
+	defer h.Shutdown(context.Background())
+
+	// 2. Create Node on Master with free local ports
+	bindPort := pickFreePort(t)
+	vhostHTTPPort := pickFreePort(t)
+	remotePort := pickFreePort(t)
+	allowRange := fmt.Sprintf("%d-%d", remotePort, remotePort+5)
+
+	nd, nodeSecret, err := svc.CreateNode(admin.ID, admin.Username, service.NodeInput{
+		Name:           "local-e2e",
+		Host:           "127.0.0.1",
+		BindPort:       bindPort,
+		VhostHTTPPort:  vhostHTTPPort,
+		VhostHTTPSPort: 0,
+		SubDomainHost:  "localtest.me",
+		AllowPorts:     allowRange,
+		AllowProtocols: "tcp,udp,http,https",
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateNode: %v", err)
+	}
+
+	// 3. Start mofrp-node (in-memory frp/server v0.72.0)
+	nodeAgent, err := node.NewAgent(masterHTTP.URL, nd.ID, nodeSecret)
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	nodeCtx, nodeCancel := context.WithCancel(context.Background())
+	defer nodeCancel()
+	go func() {
+		_ = nodeAgent.Run(nodeCtx)
+	}()
+
+	// Wait for node online & frps listening
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if h.IsNodeOnline(nd.ID) {
+			if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", bindPort), 200*time.Millisecond); err == nil {
+				_ = c.Close()
+				break
+			}
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if !h.IsNodeOnline(nd.ID) {
+		t.Fatal("node failed to come online")
+	}
+
+	// 4. Start local backend HTTP service behind the client
+	localBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("MOFRP_E2E_OK:" + r.Host))
+	}))
+	defer localBackend.Close()
+	localPort := localBackend.Listener.Addr().(*net.TCPAddr).Port
+
+	// 5. Start mofrp-client via account password login (pure in-memory, zero frpc.toml)
+	sessionFile := filepath.Join(t.TempDir(), "session.json")
+	eng := client.NewEngine(sessionFile)
+	defer eng.Stop()
+
+	sess, err := eng.Login(masterHTTP.URL, "admin", "admin12345", "E2E-Desktop", 0)
+	if err != nil {
+		t.Fatalf("client Login failed: %v", err)
+	}
+
+	// Wait for client WS online
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && !h.IsClientOnline(sess.ClientID) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !h.IsClientOnline(sess.ClientID) {
+		t.Fatal("client failed to connect control WS")
+	}
+
+	// 6. Create TCP tunnel on Master -> verify live forwarding through in-memory frp
+	_, err = svc.CreateTunnel(&admin, service.TunnelInput{
+		ClientID:   sess.ClientID,
+		NodeID:     nd.ID,
+		Name:       "e2e-tcp",
+		Protocol:   "tcp",
+		LocalIP:    "127.0.0.1",
+		LocalPort:  localPort,
+		RemotePort: remotePort,
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateTunnel TCP: %v", err)
+	}
+
+	// Poll until TCP forwarded port answers with backend response
+	httpClient := &http.Client{Timeout: 2 * time.Second}
+	var tcpOK bool
+	deadline = time.Now().Add(12 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := httpClient.Get(fmt.Sprintf("http://127.0.0.1:%d/", remotePort))
+		if err == nil {
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if strings.HasPrefix(string(b), "MOFRP_E2E_OK:") {
+				tcpOK = true
+				break
+			}
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if !tcpOK {
+		t.Fatalf("TCP tunnel forwarding did not become ready on port %d; logs: %+v", remotePort, eng.Logs.Snapshot())
+	}
+
+	// 7. Hot-add HTTP wildcard subdomain tunnel on Master -> verify UpdateAllConfigurer in-memory hot reload!
+	_, err = svc.CreateTunnel(&admin, service.TunnelInput{
+		ClientID:  sess.ClientID,
+		NodeID:    nd.ID,
+		Name:      "e2e-http",
+		Protocol:  "http",
+		LocalIP:   "127.0.0.1",
+		LocalPort: localPort,
+		SubDomain: "demo",
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateTunnel HTTP: %v", err)
+	}
+
+	var httpOK bool
+	deadline = time.Now().Add(12 * time.Second)
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/", vhostHTTPPort), nil)
+		req.Host = "demo.localtest.me"
+		resp, err := httpClient.Do(req)
+		if err == nil {
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && strings.Contains(string(b), "MOFRP_E2E_OK:demo.localtest.me") {
+				httpOK = true
+				break
+			}
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if !httpOK {
+		t.Fatalf("HTTP wildcard subdomain hot-reload tunnel did not respond; logs: %+v", eng.Logs.Snapshot())
+	}
+}

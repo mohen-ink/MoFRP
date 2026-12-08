@@ -1,0 +1,19 @@
+[Unit]
+Description=MoFRP Control Plane Master Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/mofrp
+Environment=MOFRP_LISTEN=:7500
+Environment=MOFRP_DB=/opt/mofrp/data/mofrp.db
+Environment=MOFRP_JWT_SECRET=CHANGE_ME_TO_64_CHAR_RANDOM_SECRET
+Environment=MOFRP_TOKEN_SECRET=CHANGE_ME_TO_64_CHAR_RANDOM_SECRET
+ExecStart=/opt/mofrp/mofrp-master
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
