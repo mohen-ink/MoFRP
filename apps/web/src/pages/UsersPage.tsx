@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Plus, Pencil, Trash2, RotateCcw, Ticket, KeyRound, Terminal } from 'lucide-react';
+import { Plus, PlusCircle, Pencil, Trash2, RotateCcw, Ticket, KeyRound, Terminal } from 'lucide-react';
 import { formatBytes, formatTime, type InviteCode, type User } from '@mofrp/shared';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -27,6 +27,12 @@ export function UsersPage() {
     code: string;
     masterUrl: string;
     loading: boolean;
+    error: string;
+  } | null>(null);
+  const [trafficModal, setTrafficModal] = useState<{
+    user: User;
+    deltaGb: string;
+    saving: boolean;
     error: string;
   } | null>(null);
 
@@ -279,6 +285,21 @@ export function UsersPage() {
                           <Button
                             variant="ghost"
                             size="icon"
+                            title="增加流量配额"
+                            onClick={() =>
+                              setTrafficModal({
+                                user: u,
+                                deltaGb: '50',
+                                saving: false,
+                                error: '',
+                              })
+                            }
+                          >
+                            <PlusCircle className="w-3.5 h-3.5 text-[var(--status-ok)]" />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon"
                             title="清零已用流量"
                             onClick={async () => {
                               setActionErr('');
@@ -461,7 +482,115 @@ export function UsersPage() {
         )}
       </Modal>
 
-      <Modal open={modalOpen} title={editing ? `编辑用户 · ${editing.username}` : '新建成员'} onClose={() => setModalOpen(false)}>
+      <Modal
+        open={!!trafficModal}
+        title={trafficModal ? `手动增加流量 · ${trafficModal.user.username}` : '手动增加流量'}
+        onClose={() => setTrafficModal(null)}
+        width="max-w-md"
+      >
+        {trafficModal && (() => {
+          const parsedGb = Number(trafficModal.deltaGb);
+          const validDelta = Number.isFinite(parsedGb) && parsedGb > 0;
+          const deltaBytes = validDelta ? Math.round(parsedGb * 1024 * 1024 * 1024) : 0;
+          const nextQuota = trafficModal.user.traffic_quota_bytes + deltaBytes;
+          const handleAddTraffic = async (e: React.FormEvent) => {
+            e.preventDefault();
+            if (!validDelta) {
+              setTrafficModal({ ...trafficModal, error: '请输入大于 0 的流量数值（GB）' });
+              return;
+            }
+            setTrafficModal({ ...trafficModal, saving: true, error: '' });
+            try {
+              await api.addUserTraffic(trafficModal.user.id, deltaBytes);
+              setTrafficModal(null);
+              await load();
+            } catch (err: any) {
+              setTrafficModal({
+                ...trafficModal,
+                saving: false,
+                error: err?.message || '增加流量失败',
+              });
+            }
+          };
+          return (
+            <form onSubmit={handleAddTraffic} className="space-y-4">
+              <div className="p-3 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-subtle)] text-xs space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[var(--text-secondary)]">当前已用 / 配额</span>
+                  <span className="font-mono-num text-[var(--text-primary)]">
+                    {formatBytes(trafficModal.user.traffic_used_bytes)} /{' '}
+                    {trafficModal.user.traffic_quota_bytes > 0
+                      ? formatBytes(trafficModal.user.traffic_quota_bytes)
+                      : '不限'}
+                  </span>
+                </div>
+                {validDelta && (
+                  <div className="flex items-center justify-between">
+                    <span className="text-[var(--text-secondary)]">增加后新配额</span>
+                    <span className="font-mono-num font-medium text-[var(--status-ok)]">
+                      {formatBytes(nextQuota)}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {trafficModal.user.traffic_quota_bytes === 0 && (
+                <div className="px-3 py-2 rounded-lg text-[11px] bg-[var(--status-warn-bg)] text-[var(--status-warn)]">
+                  提示：该用户当前配额为“不限（0）”，手动增加流量后会将其总配额设为所增数值。
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <div className="text-xs font-medium text-[var(--text-secondary)]">快捷档位</div>
+                <div className="grid grid-cols-4 gap-2">
+                  {[10, 50, 100, 500].map((gb) => (
+                    <button
+                      key={gb}
+                      type="button"
+                      onClick={() => setTrafficModal({ ...trafficModal, deltaGb: String(gb), error: '' })}
+                      className={`h-8 rounded-lg text-xs font-mono-num border transition-colors cursor-pointer ${
+                        trafficModal.deltaGb === String(gb)
+                          ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] border-transparent'
+                          : 'bg-[var(--bg-surface)] text-[var(--text-primary)] border-[var(--border-subtle)] hover:bg-[var(--bg-subtle)]'
+                      }`}
+                    >
+                      +{gb} GB
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <Input
+                label="增加流量（GB，支持小数）"
+                type="number"
+                step="any"
+                min={0.01}
+                value={trafficModal.deltaGb}
+                onChange={(e) => setTrafficModal({ ...trafficModal, deltaGb: e.target.value, error: '' })}
+                className="font-mono-num"
+                required
+              />
+
+              {trafficModal.error && (
+                <div className="px-3 py-2 rounded-lg text-xs bg-[var(--status-err-bg)] text-[var(--status-err)]">
+                  {trafficModal.error}
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <Button type="button" variant="secondary" onClick={() => setTrafficModal(null)}>
+                  取消
+                </Button>
+                <Button type="submit" disabled={trafficModal.saving || !validDelta}>
+                  {trafficModal.saving ? '提交中...' : '确认增加'}
+                </Button>
+              </div>
+            </form>
+          );
+        })()}
+      </Modal>
+
+            <Modal open={modalOpen} title={editing ? `编辑用户 · ${editing.username}` : '新建成员'} onClose={() => setModalOpen(false)}>
         <form onSubmit={handleSave} className="space-y-4">
           <Input
             label="用户名（3-32 位字符）"

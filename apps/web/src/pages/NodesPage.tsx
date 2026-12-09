@@ -249,7 +249,9 @@ export function NodesPage() {
         <div>
           <h2 className="text-lg font-semibold tracking-tight">FRP 节点</h2>
           <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-            纯中心化下发配置，修改端口段或泛域名后节点自动在内存中热重载
+            {isAdmin
+              ? '纯中心化下发配置，修改端口段或泛域名后节点自动在内存中热重载'
+              : '查看当前账号可用的转发节点、支持协议与开放端口范围'}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -278,7 +280,9 @@ export function NodesPage() {
                 <div>
                   <div className="flex items-center gap-2 flex-wrap">
                     <h3 className="text-sm font-semibold text-[var(--text-primary)]">{n.name}</h3>
-                    <span className="font-mono-num text-[11px] text-[var(--text-muted)]">#{n.id}</span>
+                    {isAdmin && (
+                      <span className="font-mono-num text-[11px] text-[var(--text-muted)]">#{n.id}</span>
+                    )}
                     <StatusBadge
                       status={
                         n.status !== 'online'
@@ -295,7 +299,7 @@ export function NodesPage() {
                           : '在线'
                       }
                     />
-                    {n.version && (
+                    {isAdmin && n.version && (
                       <span className="px-1.5 py-0.5 rounded text-[10px] font-mono-num bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
                         {n.version}
                       </span>
@@ -306,12 +310,12 @@ export function NodesPage() {
                         Auto-HTTPS
                       </span>
                     )}
-                    {!n.is_public && <StatusBadge status="warn" label="授权可见" />}
+                    {isAdmin && !n.is_public && <StatusBadge status="warn" label="授权可见" />}
                   </div>
-                  {n.description && (
+                  {isAdmin && n.description && (
                     <p className="text-xs text-[var(--text-secondary)] mt-1">{n.description}</p>
                   )}
-                  {n.update_status && (
+                  {isAdmin && n.update_status && (
                     <div className="mt-1.5 text-[11px] font-mono-num text-[var(--status-warn)]">
                       OTA [{n.update_status}]: {n.update_message}
                     </div>
@@ -387,12 +391,21 @@ export function NodesPage() {
               </div>
 
               <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs pt-2 border-t border-[var(--border-subtle)]">
-                <div>
-                  <span className="text-[var(--text-muted)]">公网地址</span>
-                  <div className="font-mono-num text-[var(--text-primary)] mt-0.5">
-                    {n.host}:{n.bind_port}
+                {isAdmin ? (
+                  <div>
+                    <span className="text-[var(--text-muted)]">公网地址</span>
+                    <div className="font-mono-num text-[var(--text-primary)] mt-0.5">
+                      {n.host}:{n.bind_port}
+                    </div>
                   </div>
-                </div>
+                ) : (
+                  <div>
+                    <span className="text-[var(--text-muted)]">支持协议</span>
+                    <div className="font-mono-num uppercase text-[var(--text-primary)] mt-0.5">
+                      {(n.allow_protocols || 'tcp,udp,http,https').split(',').map((p) => p.trim()).filter(Boolean).join(' / ')}
+                    </div>
+                  </div>
+                )}
                 <div>
                   <span className="text-[var(--text-muted)]">开放端口段</span>
                   <div className="font-mono-num text-[var(--text-primary)] mt-0.5">{n.allow_ports}</div>
@@ -460,14 +473,16 @@ export function NodesPage() {
                 </div>
               )}
 
-              <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] pt-2 border-t border-[var(--border-subtle)] font-mono-num">
-                <span>
-                  {n.active_proxies} 代理 · {n.active_conns} 连接
-                </span>
-                <span>
-                  {n.os_arch || '未上报'} · {formatTime(n.last_seen_at)}
-                </span>
-              </div>
+              {isAdmin && (
+                <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] pt-2 border-t border-[var(--border-subtle)] font-mono-num">
+                  <span>
+                    {n.active_proxies} 代理 · {n.active_conns} 连接
+                  </span>
+                  <span>
+                    {n.os_arch || '未上报'} · {formatTime(n.last_seen_at)}
+                  </span>
+                </div>
+              )}
             </Card>
           ))}
         </div>
