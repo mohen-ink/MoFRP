@@ -79,8 +79,13 @@ fn launch_installer_and_quit(
         guard.shutdown();
     }
 
-    Command::new(&canon_target)
-        .spawn()
+    let mut cmd = Command::new(&canon_target);
+    #[cfg(target_os = "windows")]
+    {
+        // Silent in-place upgrade: skip the interactive uninstall/reinstall wizard and relaunch after update.
+        cmd.args(["/S", "/UPDATE", "/R"]);
+    }
+    cmd.spawn()
         .map_err(|e| format!("启动安装程序失败: {e}"))?;
 
     let handle = app.clone();
