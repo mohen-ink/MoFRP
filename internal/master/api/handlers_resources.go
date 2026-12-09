@@ -15,9 +15,18 @@ import (
 // --- Nodes ---
 
 func sanitizeNodeForUser(u *store.User, n *store.Node) {
-	if u != nil && u.Role == store.RoleAdmin {
+	if n == nil || (u != nil && u.Role == store.RoleAdmin) {
 		return
 	}
+	n.Description = ""
+	n.BindPort = 0
+	n.Version = ""
+	n.OSArch = ""
+	n.ActiveConns = 0
+	n.ActiveProxies = 0
+	n.UpdateStatus = ""
+	n.UpdateMessage = ""
+	n.LastSeenAt = nil
 	n.FrpsError = ""
 	n.CPUPercent = 0
 	n.CPUCores = 0
@@ -189,7 +198,7 @@ func (s *Server) handleSetNodePermissions(c *gin.Context) {
 func (s *Server) handleListClients(c *gin.Context) {
 	u := currentUser(c)
 	var clients []store.Client
-	q := s.Svc.Store.DB.Order("id desc")
+	q := s.Svc.Store.DB.Preload("User").Order("id desc")
 	if u.Role != store.RoleAdmin || c.Query("mine") == "1" {
 		q = q.Where("user_id = ?", u.ID)
 	}
@@ -224,6 +233,7 @@ func (s *Server) handleUpdateClient(c *gin.Context) {
 	}
 	client.Name = strings.TrimSpace(body.Name)
 	s.Svc.Store.DB.Save(&client)
+	s.Svc.Store.DB.Preload("User").First(&client, client.ID)
 	c.JSON(http.StatusOK, gin.H{"client": client})
 }
 
@@ -269,6 +279,8 @@ func (s *Server) handleListTunnels(c *gin.Context) {
 	q := s.Svc.Store.DB.Preload("Node").Preload("User").Order("id desc")
 	if u.Role != store.RoleAdmin || c.Query("mine") == "1" {
 		q = q.Where("user_id = ?", u.ID)
+	} else if uid := strings.TrimSpace(c.Query("user_id")); uid != "" {
+		q = q.Where("user_id = ?", uid)
 	}
 	if nid := c.Query("node_id"); nid != "" {
 		q = q.Where("node_id = ?", nid)
@@ -276,6 +288,9 @@ func (s *Server) handleListTunnels(c *gin.Context) {
 	if err := q.Find(&tunnels).Error; err != nil {
 		writeServiceError(c, err)
 		return
+	}
+	for i := range tunnels {
+		sanitizeNodeForUser(u, tunnels[i].Node)
 	}
 	c.JSON(http.StatusOK, gin.H{"tunnels": tunnels})
 }
@@ -313,6 +328,7 @@ func (s *Server) handleCreateTunnel(c *gin.Context) {
 		return
 	}
 	s.Svc.Store.DB.Preload("Node").Preload("User").First(t, t.ID)
+	sanitizeNodeForUser(u, t.Node)
 	c.JSON(http.StatusCreated, gin.H{"tunnel": t})
 }
 
@@ -333,6 +349,7 @@ func (s *Server) handleUpdateTunnel(c *gin.Context) {
 		return
 	}
 	s.Svc.Store.DB.Preload("Node").Preload("User").First(t, t.ID)
+	sanitizeNodeForUser(u, t.Node)
 	c.JSON(http.StatusOK, gin.H{"tunnel": t})
 }
 
@@ -357,6 +374,7 @@ func (s *Server) handleToggleTunnel(c *gin.Context) {
 		return
 	}
 	s.Svc.Store.DB.Preload("Node").Preload("User").First(t, t.ID)
+	sanitizeNodeForUser(u, t.Node)
 	c.JSON(http.StatusOK, gin.H{"tunnel": t})
 }
 

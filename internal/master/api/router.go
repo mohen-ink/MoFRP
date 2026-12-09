@@ -115,6 +115,7 @@ func (s *Server) Engine() *gin.Engine {
 			admin.PUT("/users/:id", s.handleUpdateUser)
 			admin.DELETE("/users/:id", s.handleDeleteUser)
 			admin.POST("/users/:id/reset-traffic", s.handleResetUserTraffic)
+			admin.POST("/users/:id/add-traffic", s.handleAddUserTraffic)
 			admin.POST("/users/:id/launch-code", s.handleGenerateUserLaunchCode)
 
 			admin.GET("/invites", s.handleListInvites)

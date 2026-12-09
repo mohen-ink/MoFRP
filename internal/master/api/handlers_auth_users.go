@@ -514,6 +514,38 @@ func (s *Server) handleResetUserTraffic(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
+func (s *Server) handleAddUserTraffic(c *gin.Context) {
+	actor := currentUser(c)
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var body struct {
+		DeltaBytes int64 `json:"delta_bytes"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil || body.DeltaBytes <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "delta_bytes must be a positive integer"})
+		return
+	}
+	var user store.User
+	var oldQuota int64
+	err := s.Svc.Store.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.First(&user, id).Error; err != nil {
+			return service.ErrNotFound
+		}
+		oldQuota = user.TrafficQuotaBytes
+		user.TrafficQuotaBytes += body.DeltaBytes
+		return tx.Model(&user).Update("traffic_quota_bytes", user.TrafficQuotaBytes).Error
+	})
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	s.Svc.Store.AddAudit(actor.ID, actor.Username, "user.add_traffic", user.Username,
+		fmt.Sprintf("delta=%d quota=%d->%d", body.DeltaBytes, oldQuota, user.TrafficQuotaBytes), c.ClientIP())
+	c.JSON(http.StatusOK, gin.H{"user": user})
+}
+
 func (s *Server) handleGenerateUserLaunchCode(c *gin.Context) {
 	actor := currentUser(c)
 	id, ok := parseUintParam(c, "id")

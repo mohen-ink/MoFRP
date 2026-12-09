@@ -146,6 +146,8 @@ type Client struct {
 	LastSeenAt       *time.Time `json:"last_seen_at"`
 	CreatedAt        time.Time  `json:"created_at"`
 	UpdatedAt        time.Time  `json:"updated_at"`
+
+	User *User `gorm:"foreignKey:UserID" json:"user,omitempty"`
 }
 
 // Tunnel represents a single port or wildcard-subdomain forwarding rule owned by a user account.
