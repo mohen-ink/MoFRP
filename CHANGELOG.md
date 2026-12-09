@@ -2,6 +2,13 @@
 
 All notable changes to **MoFRP** will be documented in this file.
 
+## [v0.1.6] - 2026-12-09
+
+### 修复
+- **升级 v0.1.5 后 Master 启动崩溃、systemd 反复重启并返回 502**：旧库中 `Node.VhostHTTPSPort` / `AutoHTTPS` 因 GORM 默认命名实际存于 `vhost_http_s_port` / `auto_http_s`；v0.1.5 固定列名后 AutoMigrate 试图向已有数据的 `nodes` 表新增无默认值的 `NOT NULL` 列 `vhost_https_port`，SQLite 报 `Cannot add a NOT NULL column with default value NULL`。现在启动时先把旧列原地改名（半迁移库则补齐数据后移除旧列）并为端口列补充默认值兜底，升级不再中断；新增回归测试覆盖完整旧库与半迁移两种状态。
+- **自更新后页面自动刷新出现 502 Bad Gateway**：原先固定 4.5 秒刷新，新进程仍在校验/迁移/启动时会命中反向代理的 502。改为轮询 `GET /api/health`，服务真正就绪后再刷新（最长等待 60 秒后提示手动刷新）。
+- **侧栏左下角用户区在长页面被挤出视口**：外层 `min-h-screen` 使侧栏被拉伸到整页高度，`justify-between` 把用户名/主题/改密/退出推到整页最底部；改为锁定视口高度、由主内容区独立滚动，任意页面下侧栏底部都固定在左下角。
+
 ## [v0.1.5] - 2026-12-09
 
 ### 新增
