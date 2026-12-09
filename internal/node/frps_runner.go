@@ -9,6 +9,7 @@ import (
 
 	"github.com/fatedier/frp/pkg/config/types"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
+	frpmetrics "github.com/fatedier/frp/pkg/metrics"
 	"github.com/fatedier/frp/pkg/metrics/mem"
 	"github.com/fatedier/frp/server"
 
@@ -38,6 +39,9 @@ type FrpsRunner struct {
 }
 
 func NewFrpsRunner(bridge *PluginBridge) *FrpsRunner {
+	// Enable frp in-memory metrics collector so mem.StatsCollector records proxy traffic
+	// even when frps built-in WebServer/Dashboard is disabled.
+	frpmetrics.EnableMem()
 	return &FrpsRunner{
 		bridge:     bridge,
 		httpFront:  NewHTTPFrontProxy(),
