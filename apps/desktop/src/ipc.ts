@@ -77,12 +77,19 @@ export class SidecarIPC {
     return this.req<EngineState>('/ipc/status');
   }
 
-  login(payload: {
-    master_url: string;
-    username: string;
-    password: string;
-    device_name?: string;
-  }) {
+  login(
+    payload:
+      | {
+          launch_code: string;
+          device_name?: string;
+        }
+      | {
+          master_url: string;
+          username: string;
+          password: string;
+          device_name?: string;
+        }
+  ) {
     return this.req<EngineState>('/ipc/login', 'POST', payload);
   }
 

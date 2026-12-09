@@ -2,7 +2,9 @@ package service
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -94,10 +96,25 @@ func NewMasterService(st *store.Store, h *hub.Hub, jwtSecret string) *MasterServ
 		},
 		OnClientOffline: func(clientID uint) {
 			st.DB.Model(&store.Client{}).Where("id = ?", clientID).Update("status", store.ClientStatusOffline)
-			st.DB.Model(&store.Tunnel{}).Where("client_id = ?", clientID).Updates(map[string]any{
-				"run_status": store.TunnelRunStopped,
-				"cur_conns":  0,
-			})
+			var cl store.Client
+			if err := st.DB.First(&cl, clientID).Error; err == nil {
+				// Only mark account tunnels stopped when the user has no other online/grace client
+				var otherClients []store.Client
+				st.DB.Where("user_id = ? AND id != ?", cl.UserID, clientID).Find(&otherClients)
+				hasOtherActive := false
+				for _, oc := range otherClients {
+					if h.IsClientAllowedForActiveSession(oc.ID) {
+						hasOtherActive = true
+						break
+					}
+				}
+				if !hasOtherActive {
+					st.DB.Model(&store.Tunnel{}).Where("user_id = ?", cl.UserID).Updates(map[string]any{
+						"run_status": store.TunnelRunStopped,
+						"cur_conns":  0,
+					})
+				}
+			}
 		},
 	}
 	return svc
@@ -247,7 +264,66 @@ func (s *MasterService) ClientLogin(username, password, deviceName, deviceUID, o
 	if err != nil {
 		return nil, nil, "", err
 	}
+	return s.issueClientSession(user, deviceName, deviceUID, osArch, version, ip, existingClientID)
+}
 
+// ClientLoginWithLaunchKey authenticates a user via a revocable account launch key and issues a client session.
+func (s *MasterService) ClientLoginWithLaunchKey(launchKey, deviceName, deviceUID, osArch, version, ip string, existingClientID uint) (*store.User, *store.Client, string, error) {
+	launchKey = strings.TrimSpace(launchKey)
+	if launchKey == "" {
+		return nil, nil, "", ErrUnauthorized
+	}
+	var user store.User
+	if err := s.Store.DB.Where("launch_key_hash = ?", crypto.SHA256Hex(launchKey)).First(&user).Error; err != nil {
+		return nil, nil, "", fmt.Errorf("%w: invalid or expired launch code", ErrUnauthorized)
+	}
+	if user.Status != store.UserStatusActive {
+		return nil, nil, "", fmt.Errorf("%w: account disabled", ErrForbidden)
+	}
+	return s.issueClientSession(&user, deviceName, deviceUID, osArch, version, ip, existingClientID)
+}
+
+// GenerateUserLaunchCode rotates an account's revocable launch key and returns a Base64URL-encoded launch code.
+func (s *MasterService) GenerateUserLaunchCode(actorID uint, actorName string, userID uint, masterURL, ip string) (string, *store.User, error) {
+	var user store.User
+	if err := s.Store.DB.First(&user, userID).Error; err != nil {
+		return "", nil, ErrNotFound
+	}
+	masterURL = strings.TrimRight(strings.TrimSpace(masterURL), "/")
+	if masterURL == "" {
+		return "", nil, fmt.Errorf("%w: master_url is required", ErrBadRequest)
+	}
+	if !strings.HasPrefix(masterURL, "http://") && !strings.HasPrefix(masterURL, "https://") {
+		masterURL = "http://" + masterURL
+	}
+
+	rawKey, err := crypto.RandomHex(24)
+	if err != nil {
+		return "", nil, err
+	}
+	if err := s.Store.DB.Model(&user).Update("launch_key_hash", crypto.SHA256Hex(rawKey)).Error; err != nil {
+		return "", nil, err
+	}
+
+	payload := struct {
+		Master   string `json:"m"`
+		Username string `json:"u"`
+		Key      string `json:"k"`
+	}{
+		Master:   masterURL,
+		Username: user.Username,
+		Key:      rawKey,
+	}
+	rawJSON, err := json.Marshal(payload)
+	if err != nil {
+		return "", nil, err
+	}
+	code := "mofrp1_" + base64.RawURLEncoding.EncodeToString(rawJSON)
+	s.Store.AddAudit(actorID, actorName, "user.launch_code", user.Username, "master="+masterURL, ip)
+	return code, &user, nil
+}
+
+func (s *MasterService) issueClientSession(user *store.User, deviceName, deviceUID, osArch, version, ip string, existingClientID uint) (*store.User, *store.Client, string, error) {
 	rawToken, err := crypto.RandomHex(32)
 	if err != nil {
 		return nil, nil, "", err

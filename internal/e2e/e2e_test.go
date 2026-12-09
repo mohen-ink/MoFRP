@@ -103,7 +103,20 @@ func TestEndToEndMasterNodeClient(t *testing.T) {
 	defer localBackend.Close()
 	localPort := localBackend.Listener.Addr().(*net.TCPAddr).Port
 
-	// 5. Start mofrp-client via account password login (pure in-memory, zero frpc.toml)
+	// 5. Create account-scoped TCP tunnel BEFORE any client logs in (no ClientID required!)
+	_, err = svc.CreateTunnel(&admin, service.TunnelInput{
+		NodeID:     nd.ID,
+		Name:       "e2e-tcp",
+		Protocol:   "tcp",
+		LocalIP:    "127.0.0.1",
+		LocalPort:  localPort,
+		RemotePort: remotePort,
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateTunnel TCP (account-scoped): %v", err)
+	}
+
+	// 6. Start mofrp-client via account password login -> automatically receives account tunnels!
 	sessionFile := filepath.Join(t.TempDir(), "session.json")
 	eng := client.NewEngine(sessionFile)
 	defer eng.Stop()
@@ -120,20 +133,6 @@ func TestEndToEndMasterNodeClient(t *testing.T) {
 	}
 	if !h.IsClientOnline(sess.ClientID) {
 		t.Fatal("client failed to connect control WS")
-	}
-
-	// 6. Create TCP tunnel on Master -> verify live forwarding through in-memory frp
-	_, err = svc.CreateTunnel(&admin, service.TunnelInput{
-		ClientID:   sess.ClientID,
-		NodeID:     nd.ID,
-		Name:       "e2e-tcp",
-		Protocol:   "tcp",
-		LocalIP:    "127.0.0.1",
-		LocalPort:  localPort,
-		RemotePort: remotePort,
-	}, "127.0.0.1")
-	if err != nil {
-		t.Fatalf("CreateTunnel TCP: %v", err)
 	}
 
 	// Poll until TCP forwarded port answers with backend response
@@ -156,9 +155,8 @@ func TestEndToEndMasterNodeClient(t *testing.T) {
 		t.Fatalf("TCP tunnel forwarding did not become ready on port %d; logs: %+v", remotePort, eng.Logs.Snapshot())
 	}
 
-	// 7. Hot-add HTTP wildcard subdomain tunnel on Master -> verify UpdateAllConfigurer in-memory hot reload!
+	// 7. Hot-add account-scoped HTTP wildcard subdomain tunnel on Master -> verify UpdateAllConfigurer in-memory hot reload!
 	_, err = svc.CreateTunnel(&admin, service.TunnelInput{
-		ClientID:  sess.ClientID,
 		NodeID:    nd.ID,
 		Name:      "e2e-http",
 		Protocol:  "http",

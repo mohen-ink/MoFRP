@@ -221,7 +221,8 @@ func (s *MasterService) ListAccessibleNodes(user *store.User) ([]store.Node, err
 // --- Tunnel Management ---
 
 type TunnelInput struct {
-	ClientID           uint   `json:"client_id"`
+	UserID             uint   `json:"user_id,omitempty"`
+	ClientID           uint   `json:"client_id,omitempty"` // ignored: tunnels are account-scoped
 	NodeID             uint   `json:"node_id"`
 	Name               string `json:"name"`
 	Protocol           string `json:"protocol"`
@@ -251,18 +252,13 @@ func (s *MasterService) CreateTunnel(actor *store.User, in TunnelInput, ip strin
 		return nil, fmt.Errorf("%w: local_port must be 1-65535", ErrBadRequest)
 	}
 
-	// Verify client ownership
-	var client store.Client
-	if err := s.Store.DB.First(&client, in.ClientID).Error; err != nil {
-		return nil, fmt.Errorf("%w: client not found", ErrNotFound)
+	// Determine account owner (tunnels are account-scoped and do not require a bound client)
+	ownerID := actor.ID
+	if actor.Role == store.RoleAdmin && in.UserID > 0 {
+		ownerID = in.UserID
 	}
-	if actor.Role != store.RoleAdmin && client.UserID != actor.ID {
-		return nil, ErrForbidden
-	}
-
-	// Load tunnel owner (client owner)
 	var owner store.User
-	if err := s.Store.DB.First(&owner, client.UserID).Error; err != nil {
+	if err := s.Store.DB.First(&owner, ownerID).Error; err != nil {
 		return nil, ErrNotFound
 	}
 	if owner.MaxTunnels > 0 {
@@ -316,7 +312,7 @@ func (s *MasterService) CreateTunnel(actor *store.User, in TunnelInput, ip strin
 
 	tunnel := store.Tunnel{
 		UserID:             owner.ID,
-		ClientID:           client.ID,
+		ClientID:           0,
 		NodeID:             node.ID,
 		Name:               in.Name,
 		ProxyName:          "tmp_" + mustRandHex(8),
@@ -337,7 +333,7 @@ func (s *MasterService) CreateTunnel(actor *store.User, in TunnelInput, ip strin
 		return nil, err
 	}
 
-	_ = s.SyncClientTunnels(client.ID)
+	s.SyncUserTunnels(owner.ID)
 	s.Store.AddAudit(actor.ID, actor.Username, "tunnel.create", tunnel.ProxyName,
 		fmt.Sprintf("%s %s:%d -> node#%d port=%d sub=%s", tunnel.Protocol, tunnel.LocalIP, tunnel.LocalPort, tunnel.NodeID, tunnel.RemotePort, tunnel.SubDomain), ip)
 	return &tunnel, nil
@@ -352,7 +348,6 @@ func (s *MasterService) UpdateTunnel(actor *store.User, tunnelID uint, in Tunnel
 		return nil, ErrForbidden
 	}
 
-	oldClientID := tunnel.ClientID
 	oldNodeID := tunnel.NodeID
 
 	if strings.TrimSpace(in.Name) != "" {
@@ -371,19 +366,10 @@ func (s *MasterService) UpdateTunnel(actor *store.User, tunnelID uint, in Tunnel
 		}
 		tunnel.Protocol = p
 	}
-	if in.ClientID > 0 && in.ClientID != tunnel.ClientID {
-		var c store.Client
-		if err := s.Store.DB.First(&c, in.ClientID).Error; err != nil {
-			return nil, fmt.Errorf("%w: client not found", ErrNotFound)
-		}
-		if actor.Role != store.RoleAdmin && c.UserID != actor.ID {
-			return nil, ErrForbidden
-		}
-		tunnel.ClientID = c.ID
-	}
 	if in.NodeID > 0 {
 		tunnel.NodeID = in.NodeID
 	}
+	tunnel.ClientID = 0
 
 	var owner store.User
 	if err := s.Store.DB.First(&owner, tunnel.UserID).Error; err != nil {
@@ -438,13 +424,10 @@ func (s *MasterService) UpdateTunnel(actor *store.User, tunnelID uint, in Tunnel
 		return nil, err
 	}
 
-	if !tunnel.Enabled || oldNodeID != tunnel.NodeID || oldClientID != tunnel.ClientID {
-		s.Hub.KickProxy(oldNodeID, protocol.FormatClientUserKey(oldClientID)+"."+tunnel.ProxyName, "tunnel updated or disabled")
+	if !tunnel.Enabled || oldNodeID != tunnel.NodeID {
+		s.kickUserTunnelProxy(tunnel.UserID, oldNodeID, tunnel.ProxyName, "tunnel updated or disabled")
 	}
-	_ = s.SyncClientTunnels(tunnel.ClientID)
-	if oldClientID != tunnel.ClientID {
-		_ = s.SyncClientTunnels(oldClientID)
-	}
+	s.SyncUserTunnels(tunnel.UserID)
 	s.Store.AddAudit(actor.ID, actor.Username, "tunnel.update", tunnel.ProxyName,
 		fmt.Sprintf("enabled=%v node#%d port=%d sub=%s", tunnel.Enabled, tunnel.NodeID, tunnel.RemotePort, tunnel.SubDomain), ip)
 	return &tunnel, nil
@@ -461,13 +444,32 @@ func (s *MasterService) DeleteTunnel(actor *store.User, tunnelID uint, ip string
 	if err := s.Store.DB.Delete(&tunnel).Error; err != nil {
 		return err
 	}
-	s.Hub.KickProxy(tunnel.NodeID, protocol.FormatClientUserKey(tunnel.ClientID)+"."+tunnel.ProxyName, "tunnel deleted")
-	_ = s.SyncClientTunnels(tunnel.ClientID)
+	s.kickUserTunnelProxy(tunnel.UserID, tunnel.NodeID, tunnel.ProxyName, "tunnel deleted")
+	s.SyncUserTunnels(tunnel.UserID)
 	s.Store.AddAudit(actor.ID, actor.Username, "tunnel.delete", tunnel.ProxyName, tunnel.Name, ip)
 	return nil
 }
 
-// SyncClientTunnels pushes the complete enabled tunnel list to an online client for in-memory hot reload.
+func (s *MasterService) kickUserTunnelProxy(userID, nodeID uint, proxyName, reason string) {
+	var clients []store.Client
+	s.Store.DB.Where("user_id = ?", userID).Find(&clients)
+	for _, cl := range clients {
+		s.Hub.KickProxy(nodeID, protocol.FormatClientUserKey(cl.ID)+"."+proxyName, reason)
+	}
+}
+
+// SyncUserTunnels pushes the account's enabled tunnels to every online client owned by the user.
+func (s *MasterService) SyncUserTunnels(userID uint) {
+	var clients []store.Client
+	s.Store.DB.Where("user_id = ?", userID).Find(&clients)
+	for _, cl := range clients {
+		if s.Hub.IsClientOnline(cl.ID) {
+			_ = s.SyncClientTunnels(cl.ID)
+		}
+	}
+}
+
+// SyncClientTunnels pushes the complete enabled account tunnel list to an online client for in-memory hot reload.
 func (s *MasterService) SyncClientTunnels(clientID uint) error {
 	if !s.Hub.IsClientOnline(clientID) {
 		return nil
@@ -484,7 +486,7 @@ func (s *MasterService) SyncClientTunnels(clientID uint) error {
 	var tunnels []store.Tunnel
 	if user.Status == store.UserStatusActive && (user.TrafficQuotaBytes <= 0 || user.TrafficUsedBytes < user.TrafficQuotaBytes) {
 		s.Store.DB.Preload("Node").
-			Where("client_id = ? AND enabled = ?", clientID, true).
+			Where("user_id = ? AND enabled = ?", user.ID, true).
 			Order("id asc").
 			Find(&tunnels)
 	}

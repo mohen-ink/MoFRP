@@ -48,6 +48,7 @@ func main() {
 
 func cmdLogin(args []string) {
 	fs := flag.NewFlagSet("login", flag.ExitOnError)
+	code := fs.String("code", "", "One-click launch code generated from Master panel")
 	master := fs.String("master", "http://127.0.0.1:7500", "Master server URL")
 	user := fs.String("username", "", "Account username")
 	pass := fs.String("password", "", "Account password (prompted if omitted)")
@@ -56,32 +57,41 @@ func cmdLogin(args []string) {
 	sessionPath := fs.String("session", client.DefaultSessionPath(), "Session storage path")
 	_ = fs.Parse(args)
 
-	reader := bufio.NewReader(os.Stdin)
-	if *user == "" {
-		fmt.Print("Username: ")
-		line, _ := reader.ReadString('\n')
-		*user = strings.TrimSpace(line)
-	}
-	if *pass == "" {
-		fmt.Print("Password: ")
-		if term.IsTerminal(int(os.Stdin.Fd())) {
-			b, err := term.ReadPassword(int(os.Stdin.Fd()))
-			fmt.Println()
-			if err != nil {
-				log.Fatalf("read password failed: %v", err)
-			}
-			*pass = string(b)
-		} else {
-			line, _ := reader.ReadString('\n')
-			*pass = strings.TrimSpace(line)
-		}
-	}
-
 	var prevUID string
 	if old, err := client.LoadSession(*sessionPath); err == nil {
 		prevUID = old.DeviceUID
 	}
-	sess, err := client.LoginWithPassword(*master, *user, *pass, *device, prevUID, *clientID)
+	uid := client.LoadOrCreateDeviceUID(*sessionPath, prevUID)
+
+	var (
+		sess *client.Session
+		err  error
+	)
+	if strings.TrimSpace(*code) != "" {
+		sess, err = client.LoginWithLaunchCode(*code, *device, uid, *clientID)
+	} else {
+		reader := bufio.NewReader(os.Stdin)
+		if *user == "" {
+			fmt.Print("Username: ")
+			line, _ := reader.ReadString('\n')
+			*user = strings.TrimSpace(line)
+		}
+		if *pass == "" {
+			fmt.Print("Password: ")
+			if term.IsTerminal(int(os.Stdin.Fd())) {
+				b, readErr := term.ReadPassword(int(os.Stdin.Fd()))
+				fmt.Println()
+				if readErr != nil {
+					log.Fatalf("read password failed: %v", readErr)
+				}
+				*pass = string(b)
+			} else {
+				line, _ := reader.ReadString('\n')
+				*pass = strings.TrimSpace(line)
+			}
+		}
+		sess, err = client.LoginWithPassword(*master, *user, *pass, *device, uid, *clientID)
+	}
 	if err != nil {
 		log.Fatalf("[client] login failed: %v", err)
 	}
@@ -94,14 +104,22 @@ func cmdLogin(args []string) {
 
 func runHeadless(args []string) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	code := fs.String("code", "", "Optional one-click launch code to login and start immediately")
+	device := fs.String("device", "", "Optional device display name when using --code")
 	sessionPath := fs.String("session", client.DefaultSessionPath(), "Session storage path")
 	_ = fs.Parse(args)
 
 	eng := client.NewEngine(*sessionPath)
-	if !eng.HasSession() {
-		log.Fatalf("[client] no session found at %s; run `mofrp-client login` first", *sessionPath)
+	if strings.TrimSpace(*code) != "" {
+		if _, err := eng.LoginWithCode(*code, *device, 0); err != nil {
+			log.Fatalf("[client] launch-code login failed: %v", err)
+		}
+	} else {
+		if !eng.HasSession() {
+			log.Fatalf("[client] no session found at %s; run `mofrp-client login --code <LAUNCH_CODE>` first", *sessionPath)
+		}
+		eng.Start()
 	}
-	eng.Start()
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)

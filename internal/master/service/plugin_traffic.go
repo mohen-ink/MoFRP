@@ -110,11 +110,16 @@ func (s *MasterService) ValidateFrpNewProxy(req protocol.AuthNewProxyReq) protoc
 		return protocol.AuthNewProxyResp{Allowed: false, Reject: "custom domains are not permitted"}
 	}
 
+	var client store.Client
+	if err := s.Store.DB.First(&client, clientID).Error; err != nil {
+		return protocol.AuthNewProxyResp{Allowed: false, Reject: "client not found"}
+	}
+
 	baseName := protocol.StripUserPrefix(req.ProxyName)
 	var tunnel store.Tunnel
-	if err := s.Store.DB.Where("proxy_name = ? AND client_id = ? AND node_id = ?", baseName, clientID, req.NodeID).
+	if err := s.Store.DB.Where("proxy_name = ? AND user_id = ? AND node_id = ?", baseName, client.UserID, req.NodeID).
 		First(&tunnel).Error; err != nil {
-		s.Store.AddAudit(0, req.User, "security.proxy_rejected", req.ProxyName, "tunnel not registered for client/node", "")
+		s.Store.AddAudit(client.UserID, req.User, "security.proxy_rejected", req.ProxyName, "tunnel not registered for account/node", "")
 		return protocol.AuthNewProxyResp{Allowed: false, Reject: "unauthorized or unknown tunnel"}
 	}
 	if !tunnel.Enabled {

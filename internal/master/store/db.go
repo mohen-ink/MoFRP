@@ -77,10 +77,88 @@ func Open(dsn string) (*Store, error) {
 	}
 
 	s := &Store{DB: db}
+	if err := s.migrateDropTunnelClientFK(); err != nil {
+		return nil, fmt.Errorf("migrate tunnels fk: %w", err)
+	}
 	if err := s.ensureDefaults(); err != nil {
 		return nil, err
 	}
 	return s, nil
+}
+
+// migrateDropTunnelClientFK upgrades legacy SQLite databases where `tunnels.client_id` had a
+// FOREIGN KEY constraint referencing `clients(id)`, allowing account-scoped tunnels (client_id = 0).
+func (s *Store) migrateDropTunnelClientFK() error {
+	type fkRow struct {
+		Table string `gorm:"column:table"`
+	}
+	var fks []fkRow
+	if err := s.DB.Raw("PRAGMA foreign_key_list(tunnels)").Scan(&fks).Error; err != nil {
+		return err
+	}
+	hasClientFK := false
+	for _, fk := range fks {
+		if strings.EqualFold(fk.Table, "clients") {
+			hasClientFK = true
+			break
+		}
+	}
+	if !hasClientFK {
+		return nil
+	}
+
+	if err := s.DB.Exec("PRAGMA foreign_keys=OFF;").Error; err != nil {
+		return err
+	}
+	defer func() {
+		_ = s.DB.Exec("PRAGMA foreign_keys=ON;").Error
+	}()
+
+	return s.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("ALTER TABLE tunnels RENAME TO tunnels_legacy_fk").Error; err != nil {
+			return err
+		}
+		var idxNames []string
+		if err := tx.Raw("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'tunnels_legacy_fk' AND sql IS NOT NULL").Scan(&idxNames).Error; err != nil {
+			return err
+		}
+		for _, idx := range idxNames {
+			if err := tx.Exec(`DROP INDEX IF EXISTS "` + strings.ReplaceAll(idx, `"`, `""`) + `"`).Error; err != nil {
+				return err
+			}
+		}
+		if err := tx.AutoMigrate(&Tunnel{}); err != nil {
+			return err
+		}
+		type colInfo struct {
+			Name string `gorm:"column:name"`
+		}
+		var oldCols, newCols []colInfo
+		if err := tx.Raw("PRAGMA table_info(tunnels_legacy_fk)").Scan(&oldCols).Error; err != nil {
+			return err
+		}
+		if err := tx.Raw("PRAGMA table_info(tunnels)").Scan(&newCols).Error; err != nil {
+			return err
+		}
+		newSet := make(map[string]bool, len(newCols))
+		for _, c := range newCols {
+			newSet[c.Name] = true
+		}
+		var common []string
+		for _, c := range oldCols {
+			if newSet[c.Name] {
+				common = append(common, `"`+c.Name+`"`)
+			}
+		}
+		if len(common) > 0 {
+			cols := strings.Join(common, ", ")
+			copySQL := fmt.Sprintf("INSERT INTO tunnels (%s) SELECT %s FROM tunnels_legacy_fk", cols, cols)
+			if err := tx.Exec(copySQL).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Exec("DROP TABLE tunnels_legacy_fk").Error
+	})
 }
 
 func (s *Store) ensureDefaults() error {

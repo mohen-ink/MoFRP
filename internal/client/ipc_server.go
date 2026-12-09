@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -101,6 +102,7 @@ func (s *IPCServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
+		LaunchCode       string `json:"launch_code"`
 		MasterURL        string `json:"master_url"`
 		Username         string `json:"username"`
 		Password         string `json:"password"`
@@ -111,7 +113,12 @@ func (s *IPCServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
-	_, err := s.engine.Login(body.MasterURL, body.Username, body.Password, body.DeviceName, body.ExistingClientID)
+	var err error
+	if strings.TrimSpace(body.LaunchCode) != "" {
+		_, err = s.engine.LoginWithCode(body.LaunchCode, body.DeviceName, body.ExistingClientID)
+	} else {
+		_, err = s.engine.Login(body.MasterURL, body.Username, body.Password, body.DeviceName, body.ExistingClientID)
+	}
 	if err != nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
 		return

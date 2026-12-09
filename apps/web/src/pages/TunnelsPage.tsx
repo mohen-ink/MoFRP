@@ -3,7 +3,6 @@ import { Plus, Pencil, Trash2, RefreshCw } from 'lucide-react';
 import {
   formatBytes,
   formatTunnelEndpoint,
-  type Client,
   type Node,
   type Tunnel,
   type TunnelPayload,
@@ -24,17 +23,16 @@ import {
 } from '../components/ui';
 
 export function TunnelsPage() {
-  const { api, wsTick } = useAuth();
+  const { api, user, wsTick } = useAuth();
+  const isAdmin = user?.role === 'admin';
   const [tunnels, setTunnels] = useState<Tunnel[]>([]);
   const [nodes, setNodes] = useState<Node[]>([]);
-  const [clients, setClients] = useState<Client[]>([]);
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Tunnel | null>(null);
   const [err, setErr] = useState('');
   const [saving, setSaving] = useState(false);
 
   const [form, setForm] = useState<TunnelPayload>({
-    client_id: 0,
     node_id: 0,
     name: '',
     protocol: 'tcp',
@@ -48,14 +46,12 @@ export function TunnelsPage() {
 
   const load = useCallback(async () => {
     try {
-      const [tRes, nRes, cRes] = await Promise.all([
+      const [tRes, nRes] = await Promise.all([
         api.listTunnels(),
         api.listNodes(),
-        api.listClients(),
       ]);
       setTunnels(tRes.tunnels || []);
       setNodes(nRes.nodes || []);
-      setClients(cRes.clients || []);
     } catch {
       // ignore transient errors
     }
@@ -69,7 +65,6 @@ export function TunnelsPage() {
     setEditing(null);
     setErr('');
     setForm({
-      client_id: clients[0]?.id || 0,
       node_id: nodes[0]?.id || 0,
       name: '',
       protocol: 'tcp',
@@ -87,7 +82,6 @@ export function TunnelsPage() {
     setEditing(t);
     setErr('');
     setForm({
-      client_id: t.client_id,
       node_id: t.node_id,
       name: t.name,
       protocol: t.protocol,
@@ -144,7 +138,7 @@ export function TunnelsPage() {
         <div>
           <h2 className="text-lg font-semibold tracking-tight">隧道管理</h2>
           <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-            变更实时推送至在线客户端内存热更新，无需重启或配置文件
+            隧道归属当前账号，变更实时推送至该账号下所有在线客户端内存热更新
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -152,16 +146,16 @@ export function TunnelsPage() {
             <RefreshCw className="w-3.5 h-3.5" />
             刷新
           </Button>
-          <Button onClick={openCreate} disabled={nodes.length === 0 || clients.length === 0}>
+          <Button onClick={openCreate} disabled={nodes.length === 0}>
             <Plus className="w-3.5 h-3.5" />
             新建隧道
           </Button>
         </div>
       </div>
 
-      {(nodes.length === 0 || clients.length === 0) && (
+      {nodes.length === 0 && (
         <div className="px-4 py-3 rounded-xl text-xs bg-[var(--bg-subtle)] text-[var(--text-secondary)] border border-[var(--border-subtle)]">
-          创建隧道前请先确保已有可用节点，且至少有一台设备已通过客户端登录绑定。
+          创建隧道前请先确保已有可用节点。
         </div>
       )}
 
@@ -174,7 +168,7 @@ export function TunnelsPage() {
               <thead>
                 <tr className="border-b border-[var(--border-subtle)] text-[11px] font-medium text-[var(--text-secondary)] bg-[var(--bg-subtle)]/50">
                   <th className="py-2.5 px-4">名称 / 协议</th>
-                  <th className="py-2.5 px-4">节点 / 设备</th>
+                  <th className="py-2.5 px-4">{isAdmin ? '目标节点 / 账号' : '目标节点'}</th>
                   <th className="py-2.5 px-4">本地目标</th>
                   <th className="py-2.5 px-4">公网入口</th>
                   <th className="py-2.5 px-4">状态 / 流量</th>
@@ -209,9 +203,11 @@ export function TunnelsPage() {
                       </td>
                       <td className="py-3 px-4">
                         <div className="text-[var(--text-primary)]">{t.node?.name || `#${t.node_id}`}</div>
-                        <div className="text-[11px] text-[var(--text-muted)]">
-                          {t.client?.name || `设备 #${t.client_id}`}
-                        </div>
+                        {isAdmin && (
+                          <div className="text-[11px] text-[var(--text-muted)]">
+                            {t.user?.username || `用户 #${t.user_id}`}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4 font-mono-num text-xs text-[var(--text-secondary)]">
                         {t.local_ip}:{t.local_port}
@@ -281,32 +277,18 @@ export function TunnelsPage() {
             </Select>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
-            <Select
-              label="目标节点"
-              value={form.node_id}
-              onChange={(e) => setForm({ ...form, node_id: Number(e.target.value) })}
-              required
-            >
-              {nodes.map((n) => (
-                <option key={n.id} value={n.id}>
-                  {n.name} ({n.status === 'online' ? '在线' : '离线'})
-                </option>
-              ))}
-            </Select>
-            <Select
-              label="运行客户端"
-              value={form.client_id}
-              onChange={(e) => setForm({ ...form, client_id: Number(e.target.value) })}
-              required
-            >
-              {clients.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name} (#{c.id})
-                </option>
-              ))}
-            </Select>
-          </div>
+          <Select
+            label="目标节点"
+            value={form.node_id}
+            onChange={(e) => setForm({ ...form, node_id: Number(e.target.value) })}
+            required
+          >
+            {nodes.map((n) => (
+              <option key={n.id} value={n.id}>
+                {n.name} ({n.status === 'online' ? '在线' : '离线'})
+              </option>
+            ))}
+          </Select>
 
           <div className="grid grid-cols-2 gap-3">
             <Input

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Plus, Pencil, Trash2, RotateCcw, Ticket } from 'lucide-react';
+import { Plus, Pencil, Trash2, RotateCcw, Ticket, KeyRound, Terminal } from 'lucide-react';
 import { formatBytes, formatTime, type InviteCode, type User } from '@mofrp/shared';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -22,6 +22,13 @@ export function UsersPage() {
   const [editing, setEditing] = useState<User | null>(null);
   const [err, setErr] = useState('');
   const [actionErr, setActionErr] = useState('');
+  const [launchModal, setLaunchModal] = useState<{
+    user: User;
+    code: string;
+    masterUrl: string;
+    loading: boolean;
+    error: string;
+  } | null>(null);
 
   const [form, setForm] = useState({
     username: '',
@@ -126,6 +133,34 @@ export function UsersPage() {
   const handleCreateInvite = async () => {
     await api.createInvite(5, 168);
     await load();
+  };
+
+  const openLaunchCode = async (u: User, customMasterUrl?: string) => {
+    setLaunchModal({
+      user: u,
+      code: '',
+      masterUrl: customMasterUrl || '',
+      loading: true,
+      error: '',
+    });
+    try {
+      const res = await api.generateUserLaunchCode(u.id, customMasterUrl?.trim() || undefined);
+      setLaunchModal({
+        user: u,
+        code: res.launch_code,
+        masterUrl: res.master_url,
+        loading: false,
+        error: '',
+      });
+    } catch (e: any) {
+      setLaunchModal({
+        user: u,
+        code: '',
+        masterUrl: customMasterUrl || window.location.origin,
+        loading: false,
+        error: e?.message || '生成启动码失败',
+      });
+    }
   };
 
   return (
@@ -236,6 +271,14 @@ export function UsersPage() {
                           <Button
                             variant="ghost"
                             size="icon"
+                            title="生成一键启动码"
+                            onClick={() => openLaunchCode(u)}
+                          >
+                            <KeyRound className="w-3.5 h-3.5" />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon"
                             title="清零已用流量"
                             onClick={async () => {
                               setActionErr('');
@@ -335,6 +378,88 @@ export function UsersPage() {
           )}
         </Card>
       )}
+
+      <Modal
+        open={!!launchModal}
+        title={launchModal ? `一键启动码 · ${launchModal.user.username}` : '一键启动码'}
+        onClose={() => setLaunchModal(null)}
+        width="max-w-xl"
+      >
+        {launchModal && (
+          <div className="space-y-4">
+            <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+              此启动码已包含管理服务器地址与账号凭证（Base64 编码），粘贴至桌面客户端首页即可一键登录账号，无需输入服务器和密码。重新生成将使该账号旧启动码立即失效。
+            </p>
+
+            <div className="flex items-end gap-2">
+              <div className="flex-1">
+                <Input
+                  label="编码写入的 Master 地址"
+                  value={launchModal.masterUrl}
+                  onChange={(e) =>
+                    setLaunchModal({ ...launchModal, masterUrl: e.target.value })
+                  }
+                  placeholder={window.location.origin}
+                  className="font-mono-num"
+                />
+              </div>
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={launchModal.loading}
+                onClick={() => openLaunchCode(launchModal.user, launchModal.masterUrl)}
+              >
+                {launchModal.loading ? '生成中...' : '重新生成'}
+              </Button>
+            </div>
+
+            {launchModal.error && (
+              <div className="px-3 py-2 rounded-lg text-xs bg-[var(--status-err-bg)] text-[var(--status-err)]">
+                {launchModal.error}
+              </div>
+            )}
+
+            {launchModal.code && (
+              <>
+                <div className="p-3.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-subtle)] space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-primary)]">
+                      <KeyRound className="w-3.5 h-3.5" />
+                      一键启动码（桌面端 / 客户端通用）
+                    </span>
+                    <CopyButton text={launchModal.code} label="复制启动码" />
+                  </div>
+                  <pre className="font-mono-num text-xs text-[var(--text-primary)] whitespace-pre-wrap break-all m-0 select-all">
+                    {launchModal.code}
+                  </pre>
+                </div>
+
+                <div className="p-3 rounded-lg border border-[var(--border-subtle)] space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                      <Terminal className="w-3.5 h-3.5" />
+                      无头 CLI 一键启动命令
+                    </span>
+                    <CopyButton
+                      text={`./mofrp-client run --code ${launchModal.code}`}
+                      label="复制命令"
+                    />
+                  </div>
+                  <pre className="font-mono-num text-[11px] text-[var(--text-secondary)] whitespace-pre-wrap break-all m-0">
+                    {`./mofrp-client run --code ${launchModal.code}`}
+                  </pre>
+                </div>
+              </>
+            )}
+
+            <div className="flex justify-end pt-1">
+              <Button type="button" onClick={() => setLaunchModal(null)}>
+                完成
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
 
       <Modal open={modalOpen} title={editing ? `编辑用户 · ${editing.username}` : '新建成员'} onClose={() => setModalOpen(false)}>
         <form onSubmit={handleSave} className="space-y-4">

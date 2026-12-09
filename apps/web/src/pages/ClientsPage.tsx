@@ -35,7 +35,7 @@ export function ClientsPage() {
   };
 
   const handleDelete = async (c: Client) => {
-    if (!confirm(`删除设备「${c.name}」会同时删除绑定在该设备上的所有隧道，确认继续？`)) return;
+    if (!confirm(`删除设备「${c.name}」将断开该设备会话（账号下的隧道配置会保留），确认继续？`)) return;
     await api.deleteClient(c.id);
     await load();
   };
@@ -98,7 +98,8 @@ export function ClientsPage() {
                         </div>
                       </td>
                       <td className="py-3 px-4 font-mono-num text-xs text-[var(--text-secondary)]">
-                        {c.os_arch || '—'} · v{c.version || '1.0'}
+                        {c.os_arch || '—'} ·{' '}
+                        {c.version ? (c.version.startsWith('v') ? c.version : `v${c.version}`) : '—'}
                       </td>
                       <td className="py-3 px-4 font-mono-num text-xs text-[var(--text-secondary)]">
                         {c.last_ip || '—'}

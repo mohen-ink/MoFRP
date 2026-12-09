@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import {
   ApiClient,
+  copyText,
   formatBytes,
   formatTunnelEndpoint,
   type Node,
@@ -44,7 +45,9 @@ export default function App() {
   const [logsOpen, setLogsOpen] = useState(false);
   const [autostart, setAutostart] = useState(false);
 
-  // Login form state
+  // Login form state (default to one-click launch code)
+  const [loginMode, setLoginMode] = useState<'code' | 'password'>('code');
+  const [launchCode, setLaunchCode] = useState('');
   const [masterUrl, setMasterUrl] = useState(
     () => localStorage.getItem('mofrp_last_master') || 'http://127.0.0.1:7500'
   );
@@ -65,7 +68,6 @@ export default function App() {
   const [formErr, setFormErr] = useState('');
   const [saving, setSaving] = useState(false);
   const [form, setForm] = useState<TunnelPayload>({
-    client_id: 0,
     node_id: 0,
     name: '',
     protocol: 'tcp',
@@ -155,7 +157,7 @@ export default function App() {
     try {
       const [nRes, tRes] = await Promise.all([
         masterApi.listNodes(),
-        masterApi.listTunnels({ client_id: engine.session.client_id, mine: true }),
+        masterApi.listTunnels({ mine: true }),
       ]);
       setNodes(nRes.nodes || []);
       setTunnels(tRes.tunnels || []);
@@ -178,15 +180,32 @@ export default function App() {
     setLoginErr('');
     setLoggingIn(true);
     try {
-      localStorage.setItem('mofrp_last_master', masterUrl.trim());
-      const st = await ipc.login({
-        master_url: masterUrl.trim(),
-        username: username.trim(),
-        password,
-        device_name: deviceName.trim() || undefined,
-      });
-      setEngine(st);
-      setPassword('');
+      if (loginMode === 'code') {
+        const code = launchCode.trim();
+        if (!code) {
+          setLoginErr('请粘贴一键启动码');
+          return;
+        }
+        const st = await ipc.login({
+          launch_code: code,
+          device_name: deviceName.trim() || undefined,
+        });
+        if (st.session?.master_url) {
+          localStorage.setItem('mofrp_last_master', st.session.master_url);
+        }
+        setEngine(st);
+        setLaunchCode('');
+      } else {
+        localStorage.setItem('mofrp_last_master', masterUrl.trim());
+        const st = await ipc.login({
+          master_url: masterUrl.trim(),
+          username: username.trim(),
+          password,
+          device_name: deviceName.trim() || undefined,
+        });
+        setEngine(st);
+        setPassword('');
+      }
     } catch (e: any) {
       setLoginErr(e?.message || '登录失败');
     } finally {
@@ -213,7 +232,6 @@ export default function App() {
     setEditing(null);
     setFormErr('');
     setForm({
-      client_id: engine.session.client_id,
       node_id: nodes[0]?.id || 0,
       name: '',
       protocol: 'tcp',
@@ -231,7 +249,6 @@ export default function App() {
     setEditing(t);
     setFormErr('');
     setForm({
-      client_id: t.client_id,
       node_id: t.node_id,
       name: t.name,
       protocol: t.protocol,
@@ -267,12 +284,10 @@ export default function App() {
 
   const copyEndpoint = async (t: Tunnel) => {
     const ep = formatTunnelEndpoint(t);
-    try {
-      await navigator.clipboard.writeText(ep);
+    const ok = await copyText(ep);
+    if (ok) {
       setCopiedId(t.id);
       setTimeout(() => setCopiedId(null), 1500);
-    } catch {
-      // ignore
     }
   };
 
@@ -320,42 +335,67 @@ export default function App() {
             onSubmit={handleLogin}
             className="p-5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-3.5"
           >
-            <Field label="管理服务器地址">
-              <input
-                value={masterUrl}
-                onChange={(e) => setMasterUrl(e.target.value)}
-                placeholder="https://frp.example.com"
-                className="w-full h-9 px-3 rounded-lg text-xs font-mono-num bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)]"
-                required
-              />
-            </Field>
-            <Field label="账号">
-              <input
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder="输入用户名"
-                className="w-full h-9 px-3 rounded-lg text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)]"
-                required
-              />
-            </Field>
-            <Field label="密码">
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="输入密码"
-                className="w-full h-9 px-3 rounded-lg text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)]"
-                required
-              />
-            </Field>
-            <Field label="设备名称（可选）">
-              <input
-                value={deviceName}
-                onChange={(e) => setDeviceName(e.target.value)}
-                placeholder="默认使用当前计算机名"
-                className="w-full h-9 px-3 rounded-lg text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)]"
-              />
-            </Field>
+            {loginMode === 'code' ? (
+              <>
+                <Field label="一键启动码">
+                  <textarea
+                    rows={3}
+                    value={launchCode}
+                    onChange={(e) => setLaunchCode(e.target.value)}
+                    placeholder="粘贴 Master 账户列表生成的一键启动码（mofrp1_...）"
+                    className="w-full p-2.5 rounded-lg text-xs font-mono-num bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)] resize-none break-all"
+                    required
+                  />
+                </Field>
+                <Field label="设备名称（可选）">
+                  <input
+                    value={deviceName}
+                    onChange={(e) => setDeviceName(e.target.value)}
+                    placeholder="默认使用当前计算机名"
+                    className="w-full h-9 px-3 rounded-lg text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)]"
+                  />
+                </Field>
+              </>
+            ) : (
+              <>
+                <Field label="管理服务器地址">
+                  <input
+                    value={masterUrl}
+                    onChange={(e) => setMasterUrl(e.target.value)}
+                    placeholder="https://frp.example.com"
+                    className="w-full h-9 px-3 rounded-lg text-xs font-mono-num bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)]"
+                    required
+                  />
+                </Field>
+                <Field label="账号">
+                  <input
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    placeholder="输入用户名"
+                    className="w-full h-9 px-3 rounded-lg text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)]"
+                    required
+                  />
+                </Field>
+                <Field label="密码">
+                  <input
+                    type="password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="输入密码"
+                    className="w-full h-9 px-3 rounded-lg text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)]"
+                    required
+                  />
+                </Field>
+                <Field label="设备名称（可选）">
+                  <input
+                    value={deviceName}
+                    onChange={(e) => setDeviceName(e.target.value)}
+                    placeholder="默认使用当前计算机名"
+                    className="w-full h-9 px-3 rounded-lg text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)]"
+                  />
+                </Field>
+              </>
+            )}
 
             {loginErr && (
               <div className="px-3 py-2 rounded-lg text-xs bg-[var(--status-err-bg)] text-[var(--status-err)]">
@@ -368,8 +408,27 @@ export default function App() {
               disabled={loggingIn}
               className="w-full h-9 rounded-lg text-xs font-medium bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)] transition-colors cursor-pointer disabled:opacity-50"
             >
-              {loggingIn ? '登录并绑定设备...' : '登录'}
+              {loggingIn
+                ? '登录并连接中...'
+                : loginMode === 'code'
+                ? '一键登录'
+                : '登录'}
             </button>
+
+            <div className="pt-1 text-center">
+              <button
+                type="button"
+                onClick={() => {
+                  setLoginErr('');
+                  setLoginMode(loginMode === 'code' ? 'password' : 'code');
+                }}
+                className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] underline underline-offset-2 cursor-pointer"
+              >
+                {loginMode === 'code'
+                  ? '更多登录方式（服务器 / 账号密码）'
+                  : '返回一键启动码登录'}
+              </button>
+            </div>
           </form>
         </div>
       </div>
@@ -468,7 +527,7 @@ export default function App() {
       {/* Toolbar */}
       <div className="shrink-0 px-4 py-3 flex items-center justify-between gap-2">
         <div className="text-xs text-[var(--text-secondary)]">
-          本机隧道 <span className="font-mono-num font-medium text-[var(--text-primary)]">{tunnels.length}</span> 条 · 可用节点{' '}
+          账号隧道 <span className="font-mono-num font-medium text-[var(--text-primary)]">{tunnels.length}</span> 条 · 可用节点{' '}
           <span className="font-mono-num font-medium text-[var(--text-primary)]">
             {nodes.filter((n) => n.status === 'online').length}/{nodes.length}
           </span>
@@ -496,9 +555,9 @@ export default function App() {
       <div className="flex-1 overflow-y-auto px-4 pb-4 space-y-2.5">
         {tunnels.length === 0 ? (
           <div className="py-16 text-center rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)]">
-            <p className="text-sm font-medium">暂无本机隧道</p>
+            <p className="text-sm font-medium">暂无账号隧道</p>
             <p className="text-xs text-[var(--text-muted)] mt-1">
-              点击右上角「新建隧道」即可添加映射，改动实时热更新生效
+              点击右上角「新建隧道」或在 Web 控制台添加映射，改动实时热更新生效
             </p>
           </div>
         ) : (
@@ -657,7 +716,7 @@ export default function App() {
           <div className="w-full max-w-md rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] overflow-hidden shadow-lg">
             <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)]">
               <span className="text-xs font-semibold">
-                {editing ? `编辑隧道 · ${editing.name}` : '新建本机隧道'}
+                {editing ? `编辑隧道 · ${editing.name}` : '新建隧道'}
               </span>
               <button
                 onClick={() => setModalOpen(false)}

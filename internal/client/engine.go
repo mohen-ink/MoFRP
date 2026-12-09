@@ -119,11 +119,32 @@ func (e *Engine) Login(masterURL, username, password, deviceName string, existin
 		prevUID = e.session.DeviceUID
 	}
 	e.mu.RUnlock()
+	uid := LoadOrCreateDeviceUID(e.SessionPath, prevUID)
 
-	s, err := LoginWithPassword(masterURL, username, password, deviceName, prevUID, existingClientID)
+	s, err := LoginWithPassword(masterURL, username, password, deviceName, uid, existingClientID)
 	if err != nil {
 		return nil, err
 	}
+	return e.activateSession(s)
+}
+
+func (e *Engine) LoginWithCode(code, deviceName string, existingClientID uint) (*Session, error) {
+	var prevUID string
+	e.mu.RLock()
+	if e.session != nil {
+		prevUID = e.session.DeviceUID
+	}
+	e.mu.RUnlock()
+	uid := LoadOrCreateDeviceUID(e.SessionPath, prevUID)
+
+	s, err := LoginWithLaunchCode(code, deviceName, uid, existingClientID)
+	if err != nil {
+		return nil, err
+	}
+	return e.activateSession(s)
+}
+
+func (e *Engine) activateSession(s *Session) (*Session, error) {
 	if err := SaveSession(e.SessionPath, s); err != nil {
 		return nil, fmt.Errorf("save session: %w", err)
 	}

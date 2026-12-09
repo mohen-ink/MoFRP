@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -92,8 +93,108 @@ func EnsureDeviceUID(existing string) string {
 	return hex.EncodeToString(b)
 }
 
+// DeviceIDPath returns the persistent machine-local device_uid file path alongside session.json.
+func DeviceIDPath(sessionPath string) string {
+	if sessionPath == "" {
+		sessionPath = DefaultSessionPath()
+	}
+	return filepath.Join(filepath.Dir(sessionPath), "device_id")
+}
+
+// LoadOrCreateDeviceUID returns a stable per-machine device UID that survives login timeouts and logouts.
+func LoadOrCreateDeviceUID(sessionPath, existing string) string {
+	idPath := DeviceIDPath(sessionPath)
+	if uid := strings.TrimSpace(existing); uid != "" {
+		if _, err := os.Stat(idPath); errors.Is(err, os.ErrNotExist) {
+			_ = os.MkdirAll(filepath.Dir(idPath), 0o700)
+			_ = os.WriteFile(idPath, []byte(uid+"\n"), 0o600)
+		}
+		return uid
+	}
+	if b, err := os.ReadFile(idPath); err == nil {
+		if uid := strings.TrimSpace(string(b)); uid != "" {
+			return uid
+		}
+	}
+	uid := EnsureDeviceUID("")
+	_ = os.MkdirAll(filepath.Dir(idPath), 0o700)
+	_ = os.WriteFile(idPath, []byte(uid+"\n"), 0o600)
+	return uid
+}
+
+// LaunchCodePayload is the JSON payload encoded inside a MoFRP one-click launch code.
+type LaunchCodePayload struct {
+	Master   string `json:"m"`
+	Username string `json:"u"`
+	Key      string `json:"k"`
+}
+
+// ParseLaunchCode decodes a Base64-encoded launch code (with optional mofrp1_ / mofrp:// prefix).
+func ParseLaunchCode(raw string) (*LaunchCodePayload, error) {
+	cleaned := strings.TrimSpace(raw)
+	cleaned = strings.ReplaceAll(cleaned, "\r", "")
+	cleaned = strings.ReplaceAll(cleaned, "\n", "")
+	cleaned = strings.ReplaceAll(cleaned, " ", "")
+	if cleaned == "" {
+		return nil, errors.New("launch code is required")
+	}
+	cleaned = strings.TrimPrefix(cleaned, "mofrp1_")
+	cleaned = strings.TrimPrefix(cleaned, "mofrp://")
+
+	var decoded []byte
+	var err error
+	for _, enc := range []*base64.Encoding{
+		base64.RawURLEncoding,
+		base64.URLEncoding,
+		base64.RawStdEncoding,
+		base64.StdEncoding,
+	} {
+		if b, decErr := enc.DecodeString(cleaned); decErr == nil {
+			decoded = b
+			err = nil
+			break
+		} else {
+			err = decErr
+		}
+	}
+	if err != nil {
+		return nil, errors.New("无效的启动码格式（Base64 解码失败）")
+	}
+	var payload LaunchCodePayload
+	if err := json.Unmarshal(decoded, &payload); err != nil {
+		return nil, errors.New("无效的启动码内容")
+	}
+	payload.Master = strings.TrimRight(strings.TrimSpace(payload.Master), "/")
+	payload.Key = strings.TrimSpace(payload.Key)
+	if payload.Master == "" || payload.Key == "" {
+		return nil, errors.New("启动码缺少服务器地址或认证密钥")
+	}
+	if !strings.HasPrefix(payload.Master, "http://") && !strings.HasPrefix(payload.Master, "https://") {
+		payload.Master = "http://" + payload.Master
+	}
+	return &payload, nil
+}
+
+// LoginWithLaunchCode decodes a launch code and authenticates via POST /api/auth/client-login.
+func LoginWithLaunchCode(code, deviceName, deviceUID string, existingClientID uint) (*Session, error) {
+	payload, err := ParseLaunchCode(code)
+	if err != nil {
+		return nil, err
+	}
+	return doClientLogin(payload.Master, map[string]any{
+		"launch_key": payload.Key,
+	}, deviceName, deviceUID, existingClientID)
+}
+
 // LoginWithPassword authenticates via POST /api/auth/client-login and returns a revocable Session.
 func LoginWithPassword(masterURL, username, password, deviceName, deviceUID string, existingClientID uint) (*Session, error) {
+	return doClientLogin(masterURL, map[string]any{
+		"username": strings.TrimSpace(username),
+		"password": password,
+	}, deviceName, deviceUID, existingClientID)
+}
+
+func doClientLogin(masterURL string, authFields map[string]any, deviceName, deviceUID string, existingClientID uint) (*Session, error) {
 	masterURL = strings.TrimRight(strings.TrimSpace(masterURL), "/")
 	if masterURL == "" {
 		return nil, errors.New("master URL is required")
@@ -111,17 +212,18 @@ func LoginWithPassword(masterURL, username, password, deviceName, deviceUID stri
 	deviceUID = EnsureDeviceUID(deviceUID)
 
 	reqBody := map[string]any{
-		"username":           strings.TrimSpace(username),
-		"password":           password,
 		"device_name":        deviceName,
 		"device_uid":         deviceUID,
 		"os_arch":            runtime.GOOS + "/" + runtime.GOARCH,
 		"version":            ClientVersion,
 		"existing_client_id": existingClientID,
 	}
+	for k, v := range authFields {
+		reqBody[k] = v
+	}
 	b, _ := json.Marshal(reqBody)
 
-	httpClient := &http.Client{Timeout: 15 * time.Second}
+	httpClient := &http.Client{Timeout: 20 * time.Second}
 	resp, err := httpClient.Post(masterURL+"/api/auth/client-login", "application/json", bytes.NewReader(b))
 	if err != nil {
 		return nil, fmt.Errorf("connect to master failed: %w", err)

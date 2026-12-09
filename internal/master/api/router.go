@@ -112,6 +112,7 @@ func (s *Server) Engine() *gin.Engine {
 			admin.PUT("/users/:id", s.handleUpdateUser)
 			admin.DELETE("/users/:id", s.handleDeleteUser)
 			admin.POST("/users/:id/reset-traffic", s.handleResetUserTraffic)
+			admin.POST("/users/:id/launch-code", s.handleGenerateUserLaunchCode)
 
 			admin.GET("/invites", s.handleListInvites)
 			admin.POST("/invites", s.handleCreateInvite)
@@ -352,6 +353,14 @@ func (s *Server) handleNodeWS(c *gin.Context) {
 					"update_message": st.Message,
 					"version":        st.Version,
 				})
+				// Close the old WS session shortly after the node reports "restarting"
+				// so legacy node binaries (which blocked in ReadJSON on restart) exit promptly.
+				if st.Status == "restarting" {
+					go func() {
+						time.Sleep(1200 * time.Millisecond)
+						peer.Close()
+					}()
+				}
 			}
 		}
 	}
@@ -410,7 +419,7 @@ func (s *Server) handleClientWS(c *gin.Context) {
 			if json.Unmarshal(env.Payload, &rep) == nil {
 				for _, st := range rep.Statuses {
 					s.Svc.Store.DB.Model(&store.Tunnel{}).
-						Where("id = ? AND client_id = ?", st.TunnelID, client.ID).
+						Where("id = ? AND user_id = ?", st.TunnelID, client.UserID).
 						Updates(map[string]any{
 							"run_status": st.Status,
 							"last_error": st.Error,

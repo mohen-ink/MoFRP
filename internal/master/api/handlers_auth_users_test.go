@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"mofrp/internal/client"
 	"mofrp/internal/master/hub"
 	"mofrp/internal/master/service"
 	"mofrp/internal/master/store"
@@ -269,5 +270,129 @@ func TestUpdateProxySettingsAPI(t *testing.T) {
 	rr = doJSONReq(t, handler, http.MethodGet, "/api/system/update/check?proxy_url=ftp://bad", adminTok, nil)
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on check update with invalid proxy_url, got %d: %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestAccountScopedTunnelsWithoutClient(t *testing.T) {
+	srv, handler, admin, adminTok := setupTestAPIServer(t)
+
+	// Create a node (with NO clients registered in the system at all)
+	nd, _, err := srv.Svc.CreateNode(admin.ID, admin.Username, service.NodeInput{
+		Name:           "edge-1",
+		Host:           "1.2.3.4",
+		BindPort:       7000,
+		AllowPorts:     "20000-20010",
+		AllowProtocols: "tcp,udp,http,https",
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateNode: %v", err)
+	}
+
+	// Create tunnel directly via Web API without any client_id or existing client
+	rr := doJSONReq(t, handler, http.MethodPost, "/api/tunnels", adminTok, map[string]any{
+		"node_id":     nd.ID,
+		"name":        "web-created-ssh",
+		"protocol":    "tcp",
+		"local_ip":    "127.0.0.1",
+		"local_port":  22,
+		"remote_port": 20001,
+	})
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating tunnel without client, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var createResp struct {
+		Tunnel store.Tunnel `json:"tunnel"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &createResp)
+	if createResp.Tunnel.UserID != admin.ID || createResp.Tunnel.ClientID != 0 {
+		t.Fatalf("expected account-scoped tunnel (user_id=%d, client_id=0), got %+v", admin.ID, createResp.Tunnel)
+	}
+
+	// Register a client and then delete it; account tunnels must remain intact
+	_, cl, _, err := srv.Svc.ClientLogin("admin", "admin123", "Laptop", "uid-lap", "windows/amd64", "v0.1.2", "127.0.0.1", 0)
+	if err != nil {
+		t.Fatalf("ClientLogin: %v", err)
+	}
+	rr = doJSONReq(t, handler, http.MethodDelete, fmt.Sprintf("/api/clients/%d", cl.ID), adminTok, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("delete client failed: %d %s", rr.Code, rr.Body.String())
+	}
+
+	rr = doJSONReq(t, handler, http.MethodGet, "/api/tunnels?mine=1", adminTok, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("list tunnels failed: %d", rr.Code)
+	}
+	var listResp struct {
+		Tunnels []store.Tunnel `json:"tunnels"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &listResp)
+	if len(listResp.Tunnels) != 1 || listResp.Tunnels[0].ID != createResp.Tunnel.ID {
+		t.Fatalf("expected tunnel to survive client deletion, got %+v", listResp.Tunnels)
+	}
+}
+
+func TestUserLaunchCodeLoginAndRotation(t *testing.T) {
+	_, handler, _, adminTok := setupTestAPIServer(t)
+	httpSrv := httptest.NewServer(handler)
+	defer httpSrv.Close()
+
+	// Create normal user bob
+	rr := doJSONReq(t, handler, http.MethodPost, "/api/users", adminTok, map[string]any{
+		"username": "bob",
+		"password": "password123",
+		"role":     store.RoleUser,
+	})
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("create bob failed: %d %s", rr.Code, rr.Body.String())
+	}
+	var bobResp struct {
+		User store.User `json:"user"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &bobResp)
+	bob := bobResp.User
+
+	// Generate launch code #1 for bob pointing to httpSrv.URL
+	rr = doJSONReq(t, handler, http.MethodPost, fmt.Sprintf("/api/users/%d/launch-code", bob.ID), adminTok, map[string]any{
+		"master_url": httpSrv.URL,
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("generate launch code failed: %d %s", rr.Code, rr.Body.String())
+	}
+	var lc1 struct {
+		LaunchCode string `json:"launch_code"`
+		MasterURL  string `json:"master_url"`
+		Username   string `json:"username"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &lc1)
+	if lc1.LaunchCode == "" || lc1.Username != "bob" {
+		t.Fatalf("unexpected launch code response: %+v", lc1)
+	}
+
+	// Client logs in directly using launch code #1 (with extra whitespace/newlines to test tolerance)
+	sess, err := client.LoginWithLaunchCode("  "+lc1.LaunchCode+"\n", "Bob-PC", "", 0)
+	if err != nil {
+		t.Fatalf("LoginWithLaunchCode failed: %v", err)
+	}
+	if sess.Username != "bob" || sess.MasterURL != httpSrv.URL || sess.ClientID == 0 || sess.DeviceSessionToken == "" {
+		t.Fatalf("unexpected session from launch code: %+v", sess)
+	}
+
+	// Rotate launch code -> code #1 must immediately fail, code #2 must succeed
+	rr = doJSONReq(t, handler, http.MethodPost, fmt.Sprintf("/api/users/%d/launch-code", bob.ID), adminTok, map[string]any{
+		"master_url": httpSrv.URL,
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("rotate launch code failed: %d %s", rr.Code, rr.Body.String())
+	}
+	var lc2 struct {
+		LaunchCode string `json:"launch_code"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &lc2)
+
+	if _, err := client.LoginWithLaunchCode(lc1.LaunchCode, "Old-PC", "", 0); err == nil {
+		t.Fatal("expected rotated-out launch code #1 to fail")
+	}
+	if _, err := client.LoginWithLaunchCode(lc2.LaunchCode, "New-PC", "", 0); err != nil {
+		t.Fatalf("expected new launch code #2 to succeed, got: %v", err)
 	}
 }

@@ -59,6 +59,7 @@ type User struct {
 	ID                uint      `gorm:"primaryKey" json:"id"`
 	Username          string    `gorm:"size:64;uniqueIndex;not null" json:"username"`
 	PasswordHash      string    `gorm:"size:255;not null" json:"-"`
+	LaunchKeyHash     string    `gorm:"size:128;index" json:"-"`
 	Role              string    `gorm:"size:16;not null;default:user" json:"role"`
 	Status            string    `gorm:"size:16;not null;default:active" json:"status"`
 	MaxTunnels        int       `gorm:"not null;default:10" json:"max_tunnels"`           // 0 = unlimited
@@ -130,11 +131,11 @@ type Client struct {
 	UpdatedAt        time.Time  `json:"updated_at"`
 }
 
-// Tunnel represents a single port or wildcard-subdomain forwarding rule.
+// Tunnel represents a single port or wildcard-subdomain forwarding rule owned by a user account.
 type Tunnel struct {
 	ID                 uint      `gorm:"primaryKey" json:"id"`
 	UserID             uint      `gorm:"index;not null" json:"user_id"`
-	ClientID           uint      `gorm:"index;not null" json:"client_id"`
+	ClientID           uint      `gorm:"index;not null;default:0" json:"client_id"` // deprecated: tunnels are account-scoped (0 = unbound)
 	NodeID             uint      `gorm:"index;not null" json:"node_id"`
 	Name               string    `gorm:"size:64;not null" json:"name"`
 	ProxyName          string    `gorm:"size:64;uniqueIndex;not null" json:"proxy_name"` // t_<id>
@@ -155,9 +156,8 @@ type Tunnel struct {
 	UpdatedAt          time.Time `json:"updated_at"`
 
 	// Preloaded relations for convenience in API responses
-	Node   *Node   `gorm:"foreignKey:NodeID" json:"node,omitempty"`
-	Client *Client `gorm:"foreignKey:ClientID" json:"client,omitempty"`
-	User   *User   `gorm:"foreignKey:UserID" json:"user,omitempty"`
+	Node *Node `gorm:"foreignKey:NodeID" json:"node,omitempty"`
+	User *User `gorm:"foreignKey:UserID" json:"user,omitempty"`
 }
 
 // TrafficHourly aggregates hourly traffic deltas for dashboard charts.

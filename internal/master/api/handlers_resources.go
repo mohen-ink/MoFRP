@@ -211,7 +211,6 @@ func (s *Server) handleDeleteClient(c *gin.Context) {
 		return
 	}
 	s.Svc.Hub.KickClientImmediately(client.ID, "client deleted", true)
-	s.Svc.Store.DB.Where("client_id = ?", client.ID).Delete(&store.Tunnel{})
 	s.Svc.Store.DB.Delete(&client)
 	s.Svc.Store.AddAudit(u.ID, u.Username, "client.delete", fmt.Sprintf("client#%d (%s)", client.ID, client.Name), "deleted", c.ClientIP())
 	c.JSON(http.StatusOK, gin.H{"ok": true})
@@ -222,12 +221,9 @@ func (s *Server) handleDeleteClient(c *gin.Context) {
 func (s *Server) handleListTunnels(c *gin.Context) {
 	u := currentUser(c)
 	var tunnels []store.Tunnel
-	q := s.Svc.Store.DB.Preload("Node").Preload("Client").Order("id desc")
+	q := s.Svc.Store.DB.Preload("Node").Preload("User").Order("id desc")
 	if u.Role != store.RoleAdmin || c.Query("mine") == "1" {
 		q = q.Where("user_id = ?", u.ID)
-	}
-	if cid := c.Query("client_id"); cid != "" {
-		q = q.Where("client_id = ?", cid)
 	}
 	if nid := c.Query("node_id"); nid != "" {
 		q = q.Where("node_id = ?", nid)
@@ -251,7 +247,7 @@ func (s *Server) handleCreateTunnel(c *gin.Context) {
 		writeServiceError(c, err)
 		return
 	}
-	s.Svc.Store.DB.Preload("Node").Preload("Client").First(t, t.ID)
+	s.Svc.Store.DB.Preload("Node").Preload("User").First(t, t.ID)
 	c.JSON(http.StatusCreated, gin.H{"tunnel": t})
 }
 
@@ -271,7 +267,7 @@ func (s *Server) handleUpdateTunnel(c *gin.Context) {
 		writeServiceError(c, err)
 		return
 	}
-	s.Svc.Store.DB.Preload("Node").Preload("Client").First(t, t.ID)
+	s.Svc.Store.DB.Preload("Node").Preload("User").First(t, t.ID)
 	c.JSON(http.StatusOK, gin.H{"tunnel": t})
 }
 
@@ -295,7 +291,7 @@ func (s *Server) handleToggleTunnel(c *gin.Context) {
 		writeServiceError(c, err)
 		return
 	}
-	s.Svc.Store.DB.Preload("Node").Preload("Client").First(t, t.ID)
+	s.Svc.Store.DB.Preload("Node").Preload("User").First(t, t.ID)
 	c.JSON(http.StatusOK, gin.H{"tunnel": t})
 }
 

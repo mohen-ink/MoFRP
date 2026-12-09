@@ -129,6 +129,16 @@ func (a *Agent) connectAndServe(ctx context.Context, requestRestart func()) erro
 	a.conn = conn
 	a.connMu.Unlock()
 
+	connDone := make(chan struct{})
+	defer close(connDone)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-connDone:
+		}
+	}()
+
 	defer func() {
 		a.connMu.Lock()
 		if a.conn == conn {

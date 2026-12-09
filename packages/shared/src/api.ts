@@ -156,9 +156,8 @@ export class ApiClient {
   }
 
   // Tunnels
-  listTunnels(params?: { client_id?: number; node_id?: number; mine?: boolean }) {
+  listTunnels(params?: { node_id?: number; mine?: boolean }) {
     const q = new URLSearchParams();
-    if (params?.client_id) q.set('client_id', String(params.client_id));
     if (params?.node_id) q.set('node_id', String(params.node_id));
     if (params?.mine) q.set('mine', '1');
     const qs = q.toString();
@@ -215,6 +214,16 @@ export class ApiClient {
 
   resetUserTraffic(id: number) {
     return this.request<{ ok: boolean }>(`/api/users/${id}/reset-traffic`, { method: 'POST' });
+  }
+
+  generateUserLaunchCode(id: number, master_url?: string) {
+    return this.request<{ launch_code: string; master_url: string; username: string; user_id: number }>(
+      `/api/users/${id}/launch-code`,
+      {
+        method: 'POST',
+        body: JSON.stringify(master_url ? { master_url } : {}),
+      }
+    );
   }
 
   deleteUser(id: number) {

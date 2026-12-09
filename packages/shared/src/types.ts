@@ -51,7 +51,7 @@ export type TunnelProtocol = 'tcp' | 'udp' | 'http' | 'https';
 export interface Tunnel {
   id: number;
   user_id: number;
-  client_id: number;
+  client_id?: number;
   node_id: number;
   name: string;
   proxy_name: string;
@@ -70,6 +70,7 @@ export interface Tunnel {
   created_at: string;
   node?: Node;
   client?: Client;
+  user?: User;
 }
 
 export interface InviteCode {
@@ -195,7 +196,7 @@ export interface DashboardData {
 }
 
 export interface TunnelPayload {
-  client_id: number;
+  user_id?: number;
   node_id: number;
   name: string;
   protocol: TunnelProtocol;

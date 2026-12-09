@@ -78,6 +78,7 @@ func (s *Server) handleClientLogin(c *gin.Context) {
 	var body struct {
 		Username         string `json:"username"`
 		Password         string `json:"password"`
+		LaunchKey        string `json:"launch_key"`
 		DeviceName       string `json:"device_name"`
 		DeviceUID        string `json:"device_uid"`
 		OSArch           string `json:"os_arch"`
@@ -88,10 +89,23 @@ func (s *Server) handleClientLogin(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid json"})
 		return
 	}
-	user, client, sessionToken, err := s.Svc.ClientLogin(
-		body.Username, body.Password, body.DeviceName, body.DeviceUID,
-		body.OSArch, body.Version, c.ClientIP(), body.ExistingClientID,
+	var (
+		user         *store.User
+		client       *store.Client
+		sessionToken string
+		err          error
 	)
+	if strings.TrimSpace(body.LaunchKey) != "" {
+		user, client, sessionToken, err = s.Svc.ClientLoginWithLaunchKey(
+			body.LaunchKey, body.DeviceName, body.DeviceUID,
+			body.OSArch, body.Version, c.ClientIP(), body.ExistingClientID,
+		)
+	} else {
+		user, client, sessionToken, err = s.Svc.ClientLogin(
+			body.Username, body.Password, body.DeviceName, body.DeviceUID,
+			body.OSArch, body.Version, c.ClientIP(), body.ExistingClientID,
+		)
+	}
 	if err != nil {
 		writeServiceError(c, err)
 		return
@@ -498,6 +512,37 @@ func (s *Server) handleResetUserTraffic(c *gin.Context) {
 	}
 	s.Svc.Store.AddAudit(actor.ID, actor.Username, "user.reset_traffic", fmt.Sprintf("user#%d", id), "traffic counter reset", c.ClientIP())
 	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+func (s *Server) handleGenerateUserLaunchCode(c *gin.Context) {
+	actor := currentUser(c)
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var body struct {
+		MasterURL string `json:"master_url"`
+	}
+	_ = c.ShouldBindJSON(&body)
+	masterURL := strings.TrimSpace(body.MasterURL)
+	if masterURL == "" {
+		if cfg, err := s.Svc.Store.GetSettings(); err == nil && strings.TrimSpace(cfg.DownloadBaseURL) != "" {
+			masterURL = strings.TrimSpace(cfg.DownloadBaseURL)
+		} else {
+			masterURL = resolveRequestBaseURL(c)
+		}
+	}
+	code, user, err := s.Svc.GenerateUserLaunchCode(actor.ID, actor.Username, id, masterURL, c.ClientIP())
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"launch_code": code,
+		"master_url":  strings.TrimRight(masterURL, "/"),
+		"username":    user.Username,
+		"user_id":     user.ID,
+	})
 }
 
 func (s *Server) handleDeleteUser(c *gin.Context) {

@@ -60,6 +60,21 @@ export function NodesPage() {
     load();
   }, [load, wsTick]);
 
+  const hasActiveOTA = nodes.some((n) =>
+    n.update_status === 'queued' ||
+    n.update_status === 'downloading' ||
+    n.update_status === 'verifying' ||
+    n.update_status === 'restarting'
+  );
+
+  useEffect(() => {
+    if (!hasActiveOTA) return;
+    const timer = window.setInterval(() => {
+      load();
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [hasActiveOTA, load]);
+
   const openCreate = () => {
     setEditing(null);
     setErr('');
@@ -224,18 +239,25 @@ export function NodesPage() {
 
                 {isAdmin && (
                   <div className="flex items-center gap-1 shrink-0">
-                    {n.status === 'online' && (
-                      <Button
-                        variant={syncedVersion && n.version !== syncedVersion ? 'primary' : 'secondary'}
-                        size="sm"
-                        disabled={updatingNodeId === n.id}
-                        onClick={() => handleNodeOTA(n)}
-                        title="从 Master 内置下载仓一键更新此节点"
-                      >
-                        <ArrowUpCircle className="w-3.5 h-3.5" />
-                        {updatingNodeId === n.id ? '下发中...' : '一键更新'}
-                      </Button>
-                    )}
+                    {n.status === 'online' && (() => {
+                      const otaInProgress =
+                        n.update_status === 'queued' ||
+                        n.update_status === 'downloading' ||
+                        n.update_status === 'verifying' ||
+                        n.update_status === 'restarting';
+                      return (
+                        <Button
+                          variant={syncedVersion && n.version !== syncedVersion ? 'primary' : 'secondary'}
+                          size="sm"
+                          disabled={updatingNodeId === n.id || otaInProgress}
+                          onClick={() => handleNodeOTA(n)}
+                          title="从 Master 内置下载仓一键更新此节点"
+                        >
+                          <ArrowUpCircle className="w-3.5 h-3.5" />
+                          {updatingNodeId === n.id ? '下发中...' : otaInProgress ? '更新中...' : '一键更新'}
+                        </Button>
+                      );
+                    })()}
                     <Button variant="ghost" size="icon" onClick={() => handleResetSecret(n)} title="重置密钥并查看一键部署命令">
                       <KeyRound className="w-3.5 h-3.5" />
                     </Button>
