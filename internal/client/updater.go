@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"mofrp/pkg/crypto"
+	"mofrp/pkg/release"
 )
 
 const (
@@ -48,17 +49,19 @@ type UpdateOptions struct {
 }
 
 type UpdateCheckResult struct {
-	CurrentVersion  string `json:"current_version"`
-	LatestVersion   string `json:"latest_version"`
-	HasUpdate       bool   `json:"has_update"`
-	ReleaseURL      string `json:"release_url"`
-	ReleaseNotes    string `json:"release_notes"`
-	PublishedAt     string `json:"published_at"`
-	AssetName       string `json:"asset_name"`
-	GitHubRepo      string `json:"github_repo"`
-	UseGitHubMirror bool   `json:"use_github_mirror"`
-	GitHubMirror    string `json:"github_mirror"`
-	ProxyURL        string `json:"proxy_url"`
+	CurrentVersion   string `json:"current_version"`
+	LatestVersion    string `json:"latest_version"`
+	HasUpdate        bool   `json:"has_update"`
+	Component        string `json:"component"`
+	ComponentChanged bool   `json:"component_changed"`
+	ReleaseURL       string `json:"release_url"`
+	ReleaseNotes     string `json:"release_notes"`
+	PublishedAt      string `json:"published_at"`
+	AssetName        string `json:"asset_name"`
+	GitHubRepo       string `json:"github_repo"`
+	UseGitHubMirror  bool   `json:"use_github_mirror"`
+	GitHubMirror     string `json:"github_mirror"`
+	ProxyURL         string `json:"proxy_url"`
 }
 
 type UpdateProgress struct {
@@ -341,19 +344,53 @@ func CheckGitHubUpdate(ctx context.Context, sessionPath string, opts UpdateOptio
 	}
 	assetName := TargetClientAssetName(mode, runtime.GOOS, runtime.GOARCH)
 
+	component := "client"
+	if strings.EqualFold(mode, "desktop") {
+		component = "desktop"
+	}
+	// A release tag that only changed other components must not prompt this
+	// binary to reinstall itself. Older releases have no manifest, in which
+	// case we keep the version-only behaviour.
+	componentChanged := true
+	if m, mErr := fetchClientReleaseManifest(ctx, cfg, latestTag); mErr == nil {
+		componentChanged = m.Changed(component)
+	}
+
 	return &UpdateCheckResult{
-		CurrentVersion:  ClientVersion,
-		LatestVersion:   latestTag,
-		HasUpdate:       IsNewerVersion(ClientVersion, latestTag),
-		ReleaseURL:      fmt.Sprintf("%s/%s/releases/tag/%s", strings.TrimRight(githubWebBaseURL, "/"), cfg.GitHubRepo, latestTag),
-		ReleaseNotes:    releaseNotes,
-		PublishedAt:     publishedAt,
-		AssetName:       assetName,
-		GitHubRepo:      cfg.GitHubRepo,
-		UseGitHubMirror: cfg.UseGitHubMirror,
-		GitHubMirror:    cfg.GitHubMirror,
-		ProxyURL:        cfg.ProxyURL,
+		CurrentVersion:   ClientVersion,
+		LatestVersion:    latestTag,
+		HasUpdate:        IsNewerVersion(ClientVersion, latestTag) && componentChanged,
+		Component:        component,
+		ComponentChanged: componentChanged,
+		ReleaseURL:       fmt.Sprintf("%s/%s/releases/tag/%s", strings.TrimRight(githubWebBaseURL, "/"), cfg.GitHubRepo, latestTag),
+		ReleaseNotes:     releaseNotes,
+		PublishedAt:      publishedAt,
+		AssetName:        assetName,
+		GitHubRepo:       cfg.GitHubRepo,
+		UseGitHubMirror:  cfg.UseGitHubMirror,
+		GitHubMirror:     cfg.GitHubMirror,
+		ProxyURL:         cfg.ProxyURL,
 	}, nil
+}
+
+// fetchClientReleaseManifest loads components.json for a release tag. A
+// missing manifest (releases published before manifests existed) is treated as
+// "all components changed" by callers.
+func fetchClientReleaseManifest(ctx context.Context, cfg UpdateConfig, tag string) (*release.Manifest, error) {
+	tag = strings.TrimSpace(tag)
+	if tag == "" {
+		return nil, errors.New("empty release tag")
+	}
+	raw := fmt.Sprintf(
+		"%s/%s/releases/download/%s/components.json",
+		strings.TrimRight(githubWebBaseURL, "/"), cfg.GitHubRepo, tag,
+	)
+	assetURL := applyClientGitHubMirror(raw, cfg.UseGitHubMirror, cfg.GitHubMirror)
+	b, err := clientDownloadBytes(ctx, assetURL, cfg.ProxyURL, 15*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return release.ParseManifest(b)
 }
 
 func discoverClientLatestTagViaRedirect(ctx context.Context, repo string, useMirror bool, mirrorBase, proxyURL string) (string, error) {

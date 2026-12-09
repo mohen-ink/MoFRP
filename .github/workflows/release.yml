@@ -13,9 +13,22 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+      master: ${{ steps.components.outputs.master }}
+      node: ${{ steps.components.outputs.node }}
+      client: ${{ steps.components.outputs.client }}
+      desktop: ${{ steps.components.outputs.desktop }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # Tags and full history are needed to diff against the previous release.
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
 
       - name: Validate tag and version
         id: meta
@@ -34,6 +47,19 @@ jobs:
             fi
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          # VERSION is the single source of truth; generated manifests must match it.
+          node scripts/sync-version.mjs --check
+          node --test scripts/changed-components.test.mjs
+
+      - name: Compute changed components
+        id: components
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        shell: bash
+        run: |
+          node scripts/changed-components.mjs --version "$TAG" --out components.json --github-output "$GITHUB_OUTPUT"
+          cat components.json
 
       - name: Extract release notes from CHANGELOG.md
         env:
@@ -79,12 +105,6 @@ jobs:
           Path("release_notes.md").write_text(notes + "\n", encoding="utf-8")
           print(f"Extracted {len(notes)} chars of release notes for {tag}.")
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-
       - name: Build embedded React Web Console
         run: |
           npm ci
@@ -119,9 +139,14 @@ jobs:
           path: |
             dist/*
             release_notes.md
+            components.json
 
   build-desktop:
     needs: build-go
+    # Intentionally always built so every Release has a complete asset set and
+    # clients published before components.json keep working. Once every
+    # deployment runs a manifest-aware client, this can be narrowed:
+    #   if: needs.build-go.outputs.desktop == 'true'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -202,9 +227,9 @@ jobs:
             gh release edit "$TAG" \
               --title "MoFRP ${TAG}" \
               --notes-file publish-stage/release_notes.md
-            gh release upload "$TAG" publish-stage/dist/* --clobber
+            gh release upload "$TAG" publish-stage/dist/* publish-stage/components.json --clobber
           else
-            gh release create "$TAG" publish-stage/dist/* \
+            gh release create "$TAG" publish-stage/dist/* publish-stage/components.json \
               --verify-tag \
               --title "MoFRP ${TAG}" \
               --notes-file publish-stage/release_notes.md

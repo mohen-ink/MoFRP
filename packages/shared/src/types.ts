@@ -155,9 +155,17 @@ export interface DownloadItem {
   updated_at: string;
 }
 
+export interface SyncedComponents {
+  master: boolean;
+  node: boolean;
+  client: boolean;
+  desktop: boolean;
+}
+
 export interface SystemVersionInfo {
   version: string;
   synced_version: string;
+  synced_components?: SyncedComponents;
   downloads: DownloadItem[];
   github_repo?: string;
   github_mirror?: string;
@@ -171,6 +179,8 @@ export interface UpdateCheckResult {
   latest_version: string;
   synced_version: string;
   has_update: boolean;
+  component_changed?: boolean;
+  components?: SyncedComponents;
   release_url: string;
   release_notes: string;
   published_at: string;

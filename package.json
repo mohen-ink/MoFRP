@@ -7,6 +7,9 @@
     "apps/desktop"
   ],
   "scripts": {
+    "sync-version": "node scripts/sync-version.mjs",
+    "check-version": "node scripts/sync-version.mjs --check",
+    "test:release-tools": "node --test scripts/changed-components.test.mjs",
     "dev:web": "npm --workspace @mofrp/web run dev",
     "build:web": "npm --workspace @mofrp/web run build",
     "typecheck:web": "npm --workspace @mofrp/web run typecheck",

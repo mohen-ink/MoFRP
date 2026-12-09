@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -280,6 +281,10 @@ func (s *Server) handleNodeWS(c *gin.Context) {
 		case protocol.TypeNodeHello:
 			var p protocol.NodeHelloPayload
 			if json.Unmarshal(env.Payload, &p) == nil {
+				if p.ProtocolVersion != 0 && p.ProtocolVersion != protocol.ProtocolVersion {
+					log.Printf("[master] node #%d hello uses protocol v%d (master v%d); continuing in compatibility mode",
+						node.ID, p.ProtocolVersion, protocol.ProtocolVersion)
+				}
 				now := time.Now()
 				s.Svc.Store.DB.Model(&store.Node{}).Where("id = ?", node.ID).Updates(map[string]any{
 					"version":        p.Version,
@@ -425,6 +430,10 @@ func (s *Server) handleClientWS(c *gin.Context) {
 		case protocol.TypeClientHello:
 			var p protocol.ClientHelloPayload
 			if json.Unmarshal(env.Payload, &p) == nil {
+				if p.ProtocolVersion != 0 && p.ProtocolVersion != protocol.ProtocolVersion {
+					log.Printf("[master] client #%d hello uses protocol v%d (master v%d); continuing in compatibility mode",
+						client.ID, p.ProtocolVersion, protocol.ProtocolVersion)
+				}
 				now := time.Now()
 				s.Svc.Store.DB.Model(&store.Client{}).Where("id = ?", client.ID).Updates(map[string]any{
 					"version":      p.Version,

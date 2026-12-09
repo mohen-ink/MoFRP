@@ -5,6 +5,12 @@ import (
 	"time"
 )
 
+// ProtocolVersion identifies the wire format of the WebSocket control channel.
+// It is bumped when an incompatible message change ships. Master accepts older
+// peers (no hard rejection) and logs a warning so mixed-version rollouts stay
+// possible.
+const ProtocolVersion = 1
+
 // Envelope is the unified JSON message format used over WebSocket (Master <-> Node/Client/UI)
 // and authenticated local IPC (Desktop <-> Sidecar).
 type Envelope struct {
@@ -77,9 +83,10 @@ type RPCReply struct {
 
 // NodeHelloPayload is sent when mofrp-node connects to Master.
 type NodeHelloPayload struct {
-	NodeID  uint   `json:"node_id"`
-	Version string `json:"version"`
-	OSArch  string `json:"os_arch"`
+	NodeID          uint   `json:"node_id"`
+	Version         string `json:"version"`
+	OSArch          string `json:"os_arch"`
+	ProtocolVersion int    `json:"protocol_version,omitempty"`
 }
 
 // NodeHealthMetrics carries host system health telemetry sampled on mofrp-node.
@@ -136,14 +143,14 @@ type NodeHTTPSHostsPayload struct {
 
 // NodeConfigPayload is pushed by Master to configure/reload in-memory frp/server.
 type NodeConfigPayload struct {
-	ConfigHash     string `json:"config_hash"`
-	NodeID         uint   `json:"node_id"`
-	Name           string `json:"name"`
-	Host           string `json:"host"`
-	BindPort       int    `json:"bind_port"`
-	VhostHTTPPort  int    `json:"vhost_http_port"`
-	VhostHTTPSPort int    `json:"vhost_https_port"`
-	SubDomainHost  string `json:"subdomain_host"`
+	ConfigHash      string `json:"config_hash"`
+	NodeID          uint   `json:"node_id"`
+	Name            string `json:"name"`
+	Host            string `json:"host"`
+	BindPort        int    `json:"bind_port"`
+	VhostHTTPPort   int    `json:"vhost_http_port"`
+	VhostHTTPSPort  int    `json:"vhost_https_port"`
+	SubDomainHost   string `json:"subdomain_host"`
 	AllowPorts      string `json:"allow_ports"`
 	AllowProtocols  string `json:"allow_protocols"`
 	SharedToken     string `json:"shared_token"` // internal per-node frp auth token, never given to users directly without conn_token
@@ -265,9 +272,10 @@ type KickProxyPayload struct {
 
 // ClientHelloPayload is sent when mofrp-client connects to Master.
 type ClientHelloPayload struct {
-	ClientID uint   `json:"client_id"`
-	Version  string `json:"version"`
-	OSArch   string `json:"os_arch"`
+	ClientID        uint   `json:"client_id"`
+	Version         string `json:"version"`
+	OSArch          string `json:"os_arch"`
+	ProtocolVersion int    `json:"protocol_version,omitempty"`
 }
 
 // ReqConnectTokenReq requests a 30s one-time connection token for connecting to a specific node.

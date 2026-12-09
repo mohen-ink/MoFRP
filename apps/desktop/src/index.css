@@ -1,2 +1,261 @@
 @import "tailwindcss";
 @import "@mofrp/shared/styles/tokens.css";
+
+/* Theme is driven by the `.dark` class on <html>, not the OS media query. */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ------------------------------------------------------------------ */
+/*  Desktop shell: frameless window chrome + refined surface styling    */
+/* ------------------------------------------------------------------ */
+
+:root {
+  --titlebar-h: 40px;
+  --ring-focus: 0 0 0 3px rgba(24, 24, 27, 0.07);
+  --hero-glow: radial-gradient(120% 140% at 100% 0%, rgba(24, 24, 27, 0.055), transparent 58%);
+  --dot-grid: radial-gradient(rgba(24, 24, 27, 0.09) 1px, transparent 1px);
+  --glass-bg: rgba(255, 255, 255, 0.72);
+  --card-shadow: 0 1px 2px rgba(24, 24, 27, 0.04);
+  --card-hover-shadow: 0 10px 28px -16px rgba(24, 24, 27, 0.35);
+}
+
+.dark {
+  --ring-focus: 0 0 0 3px rgba(244, 244, 242, 0.09);
+  --hero-glow: radial-gradient(120% 140% at 100% 0%, rgba(255, 255, 255, 0.075), transparent 58%);
+  --dot-grid: radial-gradient(rgba(255, 255, 255, 0.07) 1px, transparent 1px);
+  --glass-bg: rgba(23, 23, 25, 0.72);
+  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --card-hover-shadow: 0 14px 34px -16px rgba(0, 0, 0, 0.85);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  overflow: hidden;
+  background-color: var(--bg-canvas);
+}
+
+/* Text is not selectable in chrome-like areas; content stays selectable. */
+.titlebar,
+.no-select {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+input,
+textarea,
+select,
+pre,
+.selectable {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--accent-primary) 20%, transparent);
+}
+
+/* Scrollbars inside the app: slim, only visible on hover where possible. */
+.scroll-area {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+/* ---------------------------- titlebar ---------------------------- */
+
+.titlebar {
+  background: var(--glass-bg);
+  backdrop-filter: blur(18px) saturate(1.6);
+  -webkit-backdrop-filter: blur(18px) saturate(1.6);
+}
+
+.win-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 100%;
+  color: var(--text-secondary);
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.win-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.win-btn:active {
+  background: var(--bg-subtle);
+}
+
+.win-btn.close:hover {
+  background: #e5484d;
+  color: #ffffff;
+}
+
+.win-btn.close:active {
+  background: #cf3c41;
+  color: #ffffff;
+}
+
+/* ------------------------- brand & hero --------------------------- */
+
+.brand-mark {
+  background: radial-gradient(140% 140% at 18% 0%, #46464e 0%, #1b1b1f 55%, #0a0a0c 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    0 1px 3px rgba(0, 0, 0, 0.28);
+}
+
+.dark .brand-mark {
+  background: radial-gradient(140% 140% at 18% 0%, #5b5b64 0%, #2a2a2f 55%, #141417 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 1px 4px rgba(0, 0, 0, 0.55);
+}
+
+.hero-card {
+  background: linear-gradient(180deg, var(--bg-surface) 0%, color-mix(in srgb, var(--bg-subtle) 45%, var(--bg-surface)) 100%);
+  box-shadow: var(--card-shadow);
+}
+
+.login-bg {
+  background:
+    var(--dot-grid) 0 0 / 22px 22px,
+    radial-gradient(75% 60% at 50% -8%, color-mix(in srgb, var(--accent-primary) 7%, transparent), transparent 65%),
+    var(--bg-canvas);
+}
+
+.login-bg::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(55% 45% at 50% 108%, color-mix(in srgb, var(--status-ok) 9%, transparent), transparent 70%);
+}
+
+/* -------------------------- containers ---------------------------- */
+
+.tunnel-card {
+  background: var(--bg-surface);
+  box-shadow: var(--card-shadow);
+  transition:
+    border-color 0.18s ease,
+    box-shadow 0.24s ease,
+    transform 0.24s cubic-bezier(0.22, 0.68, 0.25, 1);
+}
+
+.tunnel-card:hover {
+  transform: translateY(-1px);
+  box-shadow: var(--card-hover-shadow);
+}
+
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  color: var(--text-secondary);
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.icon-btn:hover {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
+.icon-btn.danger:hover {
+  background: var(--status-err-bg);
+  color: var(--status-err);
+}
+
+/* --------------------------- animations --------------------------- */
+
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes status-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 45%, transparent);
+  }
+  70% {
+    box-shadow: 0 0 0 4px transparent;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+.rise-in {
+  animation: rise-in 0.38s cubic-bezier(0.22, 0.68, 0.25, 1) both;
+}
+
+.pop-in {
+  animation: pop-in 0.24s cubic-bezier(0.22, 0.68, 0.25, 1) both;
+}
+
+.fade-in {
+  animation: fade-in 0.2s ease-out both;
+}
+
+.status-pulse {
+  animation: status-pulse 2.4s ease-out infinite;
+}
+
+/* ---------------------------- controls ---------------------------- */
+
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+button:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+button {
+  -webkit-tap-highlight-color: transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}

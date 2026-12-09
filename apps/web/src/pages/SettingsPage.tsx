@@ -88,6 +88,15 @@ export function SettingsPage() {
         settings?.update_proxy_url ?? ''
       );
       setCheckRes(res);
+      if (!res.has_update) {
+        setUpdateBanner({
+          type: 'ok',
+          text:
+            res.component_changed === false
+              ? `已是最新：${res.latest_version} 未包含 Master 端变更`
+              : `当前已是最新版本 (${res.current_version})`,
+        });
+      }
     } catch (e: any) {
       setUpdateBanner({ type: 'err', text: `检查更新失败：${e?.message || '无法连接 GitHub'}` });
     } finally {
@@ -213,7 +222,11 @@ export function SettingsPage() {
             </Button>
             <Button size="sm" onClick={handleSelfUpdateMaster} disabled={updatingMaster || syncing}>
               <ArrowUpCircle className="w-3.5 h-3.5" />
-              {updatingMaster ? '更新中...' : '更新 Master 并同步'}
+              {updatingMaster
+                ? '更新中...'
+                : checkRes && !checkRes.has_update && checkRes.component_changed === false
+                ? '重新部署 Master 并同步'
+                : '更新 Master 并同步'}
             </Button>
           </div>
         </div>

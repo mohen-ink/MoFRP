@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"mofrp/internal/master/service"
+	"mofrp/pkg/release"
 	"mofrp/pkg/version"
 )
 
@@ -319,6 +321,12 @@ func (s *Server) handleSystemVersion(c *gin.Context) {
 		resp["use_github_mirror"] = cfg.UseGitHubMirror
 		resp["update_proxy_url"] = cfg.UpdateProxyURL
 		resp["download_base_url"] = cfg.DownloadBaseURL
+		if cfg.SyncedComponents != "" {
+			var comps release.Components
+			if err := json.Unmarshal([]byte(cfg.SyncedComponents), &comps); err == nil {
+				resp["synced_components"] = comps
+			}
+		}
 	}
 	c.JSON(http.StatusOK, resp)
 }

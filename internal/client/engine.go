@@ -432,9 +432,10 @@ func (e *Engine) connectOnce(ctx context.Context) (bool, error) {
 
 	e.Logs.Append("info", "Connected control channel to %s (device #%d)", sess.MasterURL, sess.ClientID)
 	_ = e.sendEvent(protocol.TypeClientHello, protocol.ClientHelloPayload{
-		ClientID: sess.ClientID,
-		Version:  ClientVersion,
-		OSArch:   runtime.GOOS + "/" + runtime.GOARCH,
+		ClientID:        sess.ClientID,
+		Version:         ClientVersion,
+		OSArch:          runtime.GOOS + "/" + runtime.GOARCH,
+		ProtocolVersion: protocol.ProtocolVersion,
 	})
 
 	for {

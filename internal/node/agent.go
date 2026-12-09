@@ -155,9 +155,10 @@ func (a *Agent) connectAndServe(ctx context.Context, requestRestart func()) erro
 
 	log.Printf("[node] connected to master %s as node#%d (ver=%s)", a.MasterURL, a.NodeID, version.Version)
 	_ = a.SendEvent(protocol.TypeNodeHello, protocol.NodeHelloPayload{
-		NodeID:  a.NodeID,
-		Version: version.Version,
-		OSArch:  runtime.GOOS + "/" + runtime.GOARCH,
+		NodeID:          a.NodeID,
+		Version:         version.Version,
+		OSArch:          runtime.GOOS + "/" + runtime.GOARCH,
+		ProtocolVersion: protocol.ProtocolVersion,
 	})
 
 	for {

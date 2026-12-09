@@ -89,6 +89,8 @@ curl -fsSL http://<Master地址>:7500/install-node.sh | sudo bash -s -- \
    - 点击 **「更新 Master 并同步」**：Master 会拉取最新 Release 的全平台二进制（校验 `SHA256SUMS`）存入 `data/downloads/`，并原子替换自身由 `systemd` 秒级重启。
 2. 进入 **「节点」** 页面，点击在线节点上的 **「一键更新」**：节点默认直接从 Master 内置 `/downloads/` 拉取对应架构二进制、校验 SHA-256 并自动重启上线。
 
+> **按组件更新**：每个 Release 附带 `components.json`，标记本次实际变更的组件（master / node / client / desktop）。桌面端、Master 与节点页只在自身组件发生变化时提示更新，仅发布其他组件的版本不会被误报。升级 `VERSION` 后执行 `npm run sync-version`（`scripts/build.ps1` 会自动执行），CI 会校验版本文件与 `VERSION` 一致。
+
 ---
 
 ## 日常运维命令（Linux systemd）

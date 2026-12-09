@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
+import { isTauri } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { enable as enableAutostart, disable as disableAutostart, isEnabled as isAutostartEnabled } from '@tauri-apps/plugin-autostart';
 import {
   Plus,
@@ -18,11 +20,17 @@ import {
   ChevronUp,
   Power,
   X,
+  Minus,
+  Square,
   ArrowUpCircle,
   Download,
   CheckCircle2,
   AlertCircle,
   AlertTriangle,
+  Activity,
+  Server,
+  ArrowDownUp,
+  Cable,
 } from 'lucide-react';
 import {
   ApiClient,
@@ -44,6 +52,11 @@ import {
   type EngineState,
   type LogEntry,
 } from './ipc';
+
+const inputCls =
+  'w-full h-8 px-2.5 rounded-lg text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] transition-colors placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--border-strong)]';
+
+const inputMonoCls = `${inputCls} font-mono-num`;
 
 export default function App() {
   const [dark, setDark] = useState<boolean>(() => localStorage.getItem('mofrp_theme') === 'dark');
@@ -429,7 +442,13 @@ export default function App() {
       });
       setUpdateCheck(res);
       if (!res.has_update) {
-        setUpdateBanner({ type: 'ok', text: `当前已是最新版本 (${res.current_version})` });
+        setUpdateBanner({
+          type: 'ok',
+          text:
+            res.component_changed === false
+              ? `桌面端无变更：${res.latest_version} 仅更新了其他组件`
+              : `当前已是最新版本 (${res.current_version})`,
+        });
       }
     } catch (e: any) {
       setUpdateBanner({ type: 'err', text: `检查更新失败：${e?.message || '无法连接 GitHub'}` });
@@ -440,6 +459,10 @@ export default function App() {
 
   const handleStartClientUpdate = async () => {
     if (!ipc) return;
+    if (updateCheck && !updateCheck.has_update && updateCheck.component_changed === false) {
+      setUpdateBanner({ type: 'ok', text: '本版桌面端无变更，无需更新' });
+      return;
+    }
     setUpdateBanner(null);
     try {
       const saved = await ipc.saveUpdateConfig(updateCfg);
@@ -482,27 +505,26 @@ export default function App() {
     const currentVer = engine?.version || updateCheck?.current_version || '—';
 
     return (
-      <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/35 backdrop-blur-[2px]">
-        <div className="w-full max-w-md rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] overflow-hidden shadow-lg">
-          <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)]">
-            <div className="flex items-center gap-2">
-              <ArrowUpCircle className="w-4 h-4 text-[var(--text-secondary)]" />
-              <span className="text-xs font-semibold">客户端版本更新</span>
-              <span className="px-1.5 py-0.5 rounded font-mono-num text-[10px] bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+      <div className="fixed inset-0 z-40 flex items-center justify-center p-4 bg-black/40 backdrop-blur-[3px] fade-in">
+        <div className="w-full max-w-md rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] overflow-hidden shadow-2xl pop-in">
+          <div className="flex items-center justify-between px-4 py-3.5 border-b border-[var(--border-subtle)]">
+            <div className="flex items-center gap-2.5">
+              <div className="w-7 h-7 rounded-lg bg-[var(--bg-subtle)] flex items-center justify-center text-[var(--text-secondary)]">
+                <ArrowUpCircle className="w-4 h-4" />
+              </div>
+              <span className="text-[12.5px] font-semibold tracking-tight">客户端版本更新</span>
+              <span className="px-1.5 py-0.5 rounded-md font-mono-num text-[10px] bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
                 {currentVer}
               </span>
             </div>
-            <button
-              onClick={() => setUpdateModalOpen(false)}
-              className="p-1 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
-            >
+            <button onClick={() => setUpdateModalOpen(false)} className="icon-btn w-7 h-7" title="关闭">
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
 
-          <div className="p-4 space-y-3.5 max-h-[80vh] overflow-y-auto">
+          <div className="p-4 space-y-3.5 max-h-[76vh] overflow-y-auto scroll-area">
             {/* Release check result summary */}
-            <div className="p-3 rounded-lg bg-[var(--bg-subtle)]/70 border border-[var(--border-subtle)] space-y-1.5 text-xs">
+            <div className="p-3 rounded-xl bg-[var(--bg-subtle)]/70 border border-[var(--border-subtle)] space-y-1.5 text-xs">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[var(--text-secondary)]">
                   GitHub 最新版本：
@@ -518,12 +540,16 @@ export default function App() {
                         : 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]'
                     }`}
                   >
-                    {updateCheck.has_update ? '发现新版本' : '已是最新'}
+                    {updateCheck.has_update
+                      ? '发现新版本'
+                      : updateCheck.component_changed === false
+                      ? '本版桌面端无变更'
+                      : '已是最新'}
                   </span>
                 )}
               </div>
               {updateCheck?.release_notes && (
-                <pre className="mt-1.5 max-h-24 overflow-y-auto whitespace-pre-wrap text-[11px] font-sans text-[var(--text-secondary)] bg-[var(--bg-surface)] p-2 rounded border border-[var(--border-subtle)]">
+                <pre className="mt-1.5 max-h-24 overflow-y-auto scroll-area whitespace-pre-wrap text-[11px] font-sans text-[var(--text-secondary)] bg-[var(--bg-surface)] p-2 rounded-lg border border-[var(--border-subtle)]">
                   {updateCheck.release_notes}
                 </pre>
               )}
@@ -531,30 +557,17 @@ export default function App() {
 
             {/* Mirror & Proxy configuration (same options as Master) */}
             <div className="space-y-2.5">
-              <div className="flex items-center justify-between p-2.5 rounded-lg bg-[var(--bg-subtle)]/50 border border-[var(--border-subtle)]">
+              <div className="flex items-center justify-between p-3 rounded-xl bg-[var(--bg-subtle)]/50 border border-[var(--border-subtle)]">
                 <div>
                   <div className="text-xs font-medium">GitHub 加速源</div>
                   <div className="text-[11px] text-[var(--text-muted)]">
                     关闭则直连 GitHub（可配合下方代理使用）
                   </div>
                 </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={updateCfg.use_github_mirror}
-                  onClick={() =>
-                    setUpdateCfg((c) => ({ ...c, use_github_mirror: !c.use_github_mirror }))
-                  }
-                  className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors cursor-pointer ${
-                    updateCfg.use_github_mirror ? 'bg-[var(--status-ok)]' : 'bg-[var(--border-strong)]'
-                  }`}
-                >
-                  <span
-                    className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
-                      updateCfg.use_github_mirror ? 'translate-x-4.5' : 'translate-x-1'
-                    }`}
-                  />
-                </button>
+                <Switch
+                  checked={updateCfg.use_github_mirror}
+                  onChange={() => setUpdateCfg((c) => ({ ...c, use_github_mirror: !c.use_github_mirror }))}
+                />
               </div>
 
               <Field label="加速源地址">
@@ -562,7 +575,7 @@ export default function App() {
                   value={updateCfg.github_mirror}
                   onChange={(e) => setUpdateCfg((c) => ({ ...c, github_mirror: e.target.value }))}
                   placeholder="https://ghfast.top/"
-                  className="w-full h-8 px-2.5 rounded-lg text-xs font-mono-num bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)]"
+                  className={inputMonoCls}
                 />
               </Field>
 
@@ -571,7 +584,7 @@ export default function App() {
                   value={updateCfg.proxy_url}
                   onChange={(e) => setUpdateCfg((c) => ({ ...c, proxy_url: e.target.value }))}
                   placeholder="http://127.0.0.1:7897 或 socks5://127.0.0.1:1080"
-                  className="w-full h-8 px-2.5 rounded-lg text-xs font-mono-num bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)]"
+                  className={inputMonoCls}
                 />
               </Field>
             </div>
@@ -579,7 +592,7 @@ export default function App() {
             {/* Live download / verify progress */}
             {upd && (upd.active || upd.stage === 'ready' || upd.stage === 'error') && (
               <div
-                className={`p-3 rounded-lg text-xs space-y-1.5 border ${
+                className={`p-3 rounded-xl text-xs space-y-1.5 border ${
                   upd.stage === 'error'
                     ? 'bg-[var(--status-err-bg)] text-[var(--status-err)] border-[var(--status-err)]/30'
                     : upd.stage === 'ready'
@@ -597,7 +610,7 @@ export default function App() {
                   <>
                     <div className="h-1.5 w-full rounded-full bg-black/10 dark:bg-white/10 overflow-hidden">
                       <div
-                        className="h-full bg-[var(--accent-primary)] transition-all"
+                        className="h-full rounded-full bg-[var(--accent-primary)] transition-all"
                         style={{ width: `${upd.total_bytes > 0 ? pct : 30}%` }}
                       />
                     </div>
@@ -614,7 +627,7 @@ export default function App() {
                       type="button"
                       onClick={handleManualLaunchInstaller}
                       disabled={launchingInstaller}
-                      className="h-7 px-2.5 rounded-md text-[11px] font-medium bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)] cursor-pointer disabled:opacity-50"
+                      className="h-7 px-2.5 rounded-lg text-[11px] font-medium bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)] cursor-pointer disabled:opacity-50"
                     >
                       {launchingInstaller ? '正在启动安装程序...' : '立即运行安装程序并退出'}
                     </button>
@@ -636,7 +649,7 @@ export default function App() {
             )}
 
             {/* Footer actions */}
-            <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)]">
+            <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-[var(--border-subtle)]">
               <button
                 type="button"
                 onClick={handleSaveUpdateCfg}
@@ -658,7 +671,11 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleStartClientUpdate}
-                  disabled={Boolean(upd?.active) || launchingInstaller}
+                  disabled={
+                    Boolean(upd?.active) ||
+                    launchingInstaller ||
+                    Boolean(updateCheck && !updateCheck.has_update && updateCheck.component_changed === false)
+                  }
                   className="inline-flex items-center gap-1 h-8 px-3 rounded-lg text-xs font-medium bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)] cursor-pointer disabled:opacity-50"
                 >
                   <Download className="w-3.5 h-3.5" />
@@ -666,6 +683,8 @@ export default function App() {
                     ? '下载中...'
                     : updateCheck?.has_update
                     ? `更新至 ${updateCheck.latest_version}`
+                    : updateCheck?.component_changed === false
+                    ? '桌面端无更新'
                     : '拉取最新版'}
                 </button>
               </div>
@@ -676,622 +695,827 @@ export default function App() {
     );
   };
 
-  if (bootErr) {
-    return (
-      <div className="h-screen flex items-center justify-center p-6 bg-[var(--bg-canvas)]">
-        <div className="max-w-sm text-center space-y-2">
-          <div className="text-sm font-semibold text-[var(--status-err)]">核心引擎初始化失败</div>
-          <p className="text-xs text-[var(--text-secondary)] font-mono-num">{bootErr}</p>
-        </div>
-      </div>
-    );
-  }
+  const renderTunnelModal = () => {
+    if (!modalOpen) return null;
+    const selectedNode = nodes.find((n) => n.id === Number(form.node_id));
+    const isWebProto = form.protocol === 'http' || form.protocol === 'https';
 
-  if (!engine) {
     return (
-      <div className="h-screen flex items-center justify-center text-xs text-[var(--text-muted)] bg-[var(--bg-canvas)]">
-        正在启动内存隧道引擎...
-      </div>
-    );
-  }
-
-  // --- Login View ---
-  if (!engine.logged_in || !engine.session) {
-    return (
-      <div className="h-screen flex flex-col items-center justify-center p-6 bg-[var(--bg-canvas)] relative">
-        <div className="fixed top-4 right-4 flex items-center gap-1.5">
-          <button
-            onClick={() => {
-              setUpdateBanner(null);
-              setUpdateModalOpen(true);
-            }}
-            className="relative inline-flex items-center gap-1 h-8 px-2.5 rounded-lg text-xs border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
-            title="检查客户端更新"
-          >
-            <ArrowUpCircle className="w-3.5 h-3.5" />
-            <span className="font-mono-num">{engine.version || '更新'}</span>
-            {updateCheck?.has_update && (
-              <span className="w-1.5 h-1.5 rounded-full bg-[var(--status-warn)]" />
-            )}
-          </button>
-          <button
-            onClick={() => setDark((d) => !d)}
-            className="p-2 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
-            title="切换主题"
-          >
-            {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-          </button>
-        </div>
-
-        <div className="w-full max-w-[360px] space-y-5">
-          <div className="text-center space-y-1">
-            <div className="inline-flex items-center justify-center w-9 h-9 rounded-xl bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] font-mono-num text-xs font-semibold">
-              MF
+      <div className="fixed inset-0 z-40 flex items-center justify-center p-4 bg-black/40 backdrop-blur-[3px] fade-in">
+        <div className="w-full max-w-md rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] overflow-hidden shadow-2xl pop-in">
+          <div className="flex items-center justify-between px-4 py-3.5 border-b border-[var(--border-subtle)]">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-7 h-7 rounded-lg bg-[var(--bg-subtle)] flex items-center justify-center text-[var(--text-secondary)]">
+                {editing ? <Pencil className="w-3.5 h-3.5" /> : <Plus className="w-4 h-4" />}
+              </div>
+              <span className="text-[12.5px] font-semibold tracking-tight truncate">
+                {editing ? `编辑隧道 · ${editing.name}` : '新建隧道'}
+              </span>
             </div>
-            <h1 className="text-base font-semibold tracking-tight">MoFRP 桌面客户端</h1>
-            <p className="text-xs text-[var(--text-secondary)]">纯内存运行 · 零本地隧道配置文件</p>
+            <button onClick={() => setModalOpen(false)} className="icon-btn w-7 h-7" title="关闭">
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
 
-          <form
-            onSubmit={handleLogin}
-            className="p-5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-3.5"
-          >
-            {loginMode === 'code' ? (
-              <>
-                <Field label="一键启动码">
-                  <textarea
-                    rows={3}
-                    value={launchCode}
-                    onChange={(e) => setLaunchCode(e.target.value)}
-                    placeholder="粘贴 Master 账户列表生成的一键启动码（mofrp1_...）"
-                    className="w-full p-2.5 rounded-lg text-xs font-mono-num bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)] resize-none break-all"
-                    required
-                  />
-                </Field>
-                <Field label="设备名称（可选）">
-                  <input
-                    value={deviceName}
-                    onChange={(e) => setDeviceName(e.target.value)}
-                    placeholder="默认使用当前计算机名"
-                    className="w-full h-9 px-3 rounded-lg text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)]"
-                  />
-                </Field>
-              </>
+          <form onSubmit={handleSaveTunnel} className="p-4 space-y-3 max-h-[74vh] overflow-y-auto scroll-area">
+            <div className="grid grid-cols-2 gap-3">
+              <Field label="隧道名称">
+                <input
+                  value={form.name}
+                  onChange={(e) => setForm({ ...form, name: e.target.value })}
+                  placeholder="如：本地 API"
+                  className={inputCls}
+                  required
+                />
+              </Field>
+              <Field label="协议">
+                <select
+                  value={form.protocol}
+                  onChange={(e) => setForm({ ...form, protocol: e.target.value as TunnelProtocol })}
+                  className={inputCls}
+                >
+                  <option value="tcp">TCP</option>
+                  <option value="udp">UDP</option>
+                  <option value="http">HTTP (泛子域名)</option>
+                  <option value="https">HTTPS (泛子域名)</option>
+                </select>
+              </Field>
+            </div>
+
+            <Field label="目标节点">
+              <select
+                value={form.node_id}
+                onChange={(e) => setForm({ ...form, node_id: Number(e.target.value) })}
+                className={inputCls}
+                required
+              >
+                {nodes.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {n.name} ({n.status === 'online' ? '在线' : '离线'})
+                  </option>
+                ))}
+              </select>
+            </Field>
+
+            <div className="grid grid-cols-2 gap-3">
+              <Field label="本地 IP">
+                <input
+                  value={form.local_ip}
+                  onChange={(e) => setForm({ ...form, local_ip: e.target.value })}
+                  className={inputMonoCls}
+                  required
+                />
+              </Field>
+              <Field label="本地端口">
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={form.local_port}
+                  onChange={(e) => setForm({ ...form, local_port: Number(e.target.value) })}
+                  className={inputMonoCls}
+                  required
+                />
+              </Field>
+            </div>
+
+            {!isWebProto ? (
+              <Field label={`远程端口 (0=自动分配 · 允许 ${selectedNode?.allow_ports || '—'})`}>
+                <input
+                  type="number"
+                  min={0}
+                  max={65535}
+                  value={form.remote_port}
+                  onChange={(e) => setForm({ ...form, remote_port: Number(e.target.value) })}
+                  className={inputMonoCls}
+                />
+              </Field>
             ) : (
-              <>
-                <Field label="管理服务器地址">
-                  <input
-                    value={masterUrl}
-                    onChange={(e) => setMasterUrl(e.target.value)}
-                    placeholder="https://frp.example.com"
-                    className="w-full h-9 px-3 rounded-lg text-xs font-mono-num bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)]"
-                    required
-                  />
-                </Field>
-                <Field label="账号">
-                  <input
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
-                    placeholder="输入用户名"
-                    className="w-full h-9 px-3 rounded-lg text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)]"
-                    required
-                  />
-                </Field>
-                <Field label="密码">
-                  <input
-                    type="password"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="输入密码"
-                    className="w-full h-9 px-3 rounded-lg text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)]"
-                    required
-                  />
-                </Field>
-                <Field label="设备名称（可选）">
-                  <input
-                    value={deviceName}
-                    onChange={(e) => setDeviceName(e.target.value)}
-                    placeholder="默认使用当前计算机名"
-                    className="w-full h-9 px-3 rounded-lg text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)]"
-                  />
-                </Field>
-              </>
+              <Field
+                label={`泛子域名前缀（HTTP+HTTPS 共用：${form.subdomain || '<prefix>'}.${selectedNode?.subdomain_host || '未配置'}）`}
+              >
+                <input
+                  value={form.subdomain}
+                  onChange={(e) => setForm({ ...form, subdomain: e.target.value.toLowerCase() })}
+                  placeholder="demo-app"
+                  className={inputMonoCls}
+                  required
+                />
+              </Field>
             )}
 
-            {loginErr && (
-              <div className="px-3 py-2 rounded-lg text-xs bg-[var(--status-err-bg)] text-[var(--status-err)]">
-                {loginErr}
+            {(checkingTarget || checkRes) && (
+              <div
+                className={`px-3 py-2 rounded-lg text-xs border space-y-1 ${
+                  checkingTarget
+                    ? 'bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-[var(--border-subtle)]'
+                    : checkRes?.valid
+                    ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok)] border-[var(--status-ok)]/30'
+                    : 'bg-[var(--status-err-bg)] text-[var(--status-err)] border-[var(--status-err)]/30'
+                }`}
+              >
+                <div className="flex items-start gap-1.5">
+                  {checkingTarget ? (
+                    <RefreshCw className="w-3.5 h-3.5 shrink-0 mt-0.5 animate-spin" />
+                  ) : checkRes?.valid ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  )}
+                  <span>{checkingTarget ? '正在校验端口 / 域名前缀有效性...' : checkRes?.message}</span>
+                </div>
+                {!checkingTarget && checkRes?.warning && (
+                  <div className="flex items-start gap-1.5 text-[11px] text-[var(--status-warn)] bg-[var(--status-warn-bg)] px-2 py-1.5 rounded-md mt-1">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>{checkRes.warning}</span>
+                  </div>
+                )}
               </div>
             )}
 
-            <button
-              type="submit"
-              disabled={loggingIn}
-              className="w-full h-9 rounded-lg text-xs font-medium bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)] transition-colors cursor-pointer disabled:opacity-50"
-            >
-              {loggingIn
-                ? '登录并连接中...'
-                : loginMode === 'code'
-                ? '一键登录'
-                : '登录'}
-            </button>
+            {formErr && (
+              <div className="px-3 py-2 rounded-lg text-xs bg-[var(--status-err-bg)] text-[var(--status-err)]">
+                {formErr}
+              </div>
+            )}
 
-            <div className="pt-1 text-center">
+            <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => {
-                  setLoginErr('');
-                  setLoginMode(loginMode === 'code' ? 'password' : 'code');
-                }}
-                className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] underline underline-offset-2 cursor-pointer"
+                onClick={() => setModalOpen(false)}
+                className="h-8 px-3 rounded-lg text-xs border border-[var(--border-subtle)] hover:bg-[var(--bg-subtle)] cursor-pointer"
               >
-                {loginMode === 'code'
-                  ? '更多登录方式（服务器 / 账号密码）'
-                  : '返回一键启动码登录'}
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={saving || checkingTarget || (checkRes !== null && !checkRes.valid)}
+                className="h-8 px-3.5 rounded-lg text-xs font-medium bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)] cursor-pointer disabled:opacity-45"
+              >
+                {saving ? '保存中...' : '保存并立即生效'}
               </button>
             </div>
           </form>
         </div>
-        {renderUpdateModal()}
       </div>
     );
-  }
+  };
 
-  // --- Main Compact Desktop Console ---
-  const runtimeStatusMap = new Map(engine.statuses.map((s) => [s.tunnel_id, s]));
-  const selectedNode = nodes.find((n) => n.id === Number(form.node_id));
-  const isWebProto = form.protocol === 'http' || form.protocol === 'https';
+  // ------------------------------------------------------------------
+  // Shell
+  // ------------------------------------------------------------------
+  const loggedIn = Boolean(engine?.logged_in && engine?.session);
+  const runtimeStatusMap = new Map((engine?.statuses || []).map((s) => [s.tunnel_id, s]));
+  const runningTunnels = tunnels.filter((t) => {
+    if (!t.enabled) return false;
+    if (!engine || engine.paused) return false;
+    const status = runtimeStatusMap.get(t.id)?.status || t.run_status;
+    return status === 'running';
+  }).length;
+  const onlineNodes = nodes.filter((n) => n.status === 'online').length;
+  const totalTraffic = tunnels.reduce((sum, t) => sum + t.traffic_in_bytes + t.traffic_out_bytes, 0);
+
+  const connectionTone = !engine
+    ? { label: '启动中', dot: 'bg-[var(--text-muted)]', chip: 'bg-[var(--status-muted-bg)] text-[var(--status-muted)]' }
+    : engine.paused
+    ? { label: '已暂停', dot: 'bg-[var(--status-warn)]', chip: 'bg-[var(--status-warn-bg)] text-[var(--status-warn)]' }
+    : engine.connected
+    ? { label: '服务器已连接', dot: 'bg-[var(--status-ok)]', chip: 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]' }
+    : { label: '连接中断 · 重试中', dot: 'bg-[var(--status-err)]', chip: 'bg-[var(--status-err-bg)] text-[var(--status-err)]' };
 
   return (
-    <div className="h-screen flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)] overflow-hidden">
-      {/* Top Status Bar */}
-      <header className="shrink-0 h-14 px-4 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-7 h-7 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] flex items-center justify-center font-mono-num text-[11px] font-semibold">
-            MF
+    <div className="h-full flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)] overflow-hidden">
+      {/* Frameless window titlebar */}
+      <header className="titlebar relative z-50 shrink-0 h-10 flex items-stretch border-b border-[var(--border-subtle)]">
+        <div data-tauri-drag-region className="flex items-center gap-2.5 pl-3.5 pr-3 flex-1 min-w-0">
+          <div
+            data-tauri-drag-region
+            className="brand-mark w-[22px] h-[22px] rounded-[7px] flex items-center justify-center shrink-0"
+          >
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" className="pointer-events-none">
+              <path
+                d="M2 9.5V2.5l4 4.5 4-4.5v7"
+                stroke="white"
+                strokeWidth="1.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
           </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-semibold truncate">{engine.session.device_name}</span>
-              <span
-                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium ${
-                  engine.paused
-                    ? 'bg-[var(--status-warn-bg)] text-[var(--status-warn)]'
-                    : engine.connected
-                    ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]'
-                    : 'bg-[var(--status-err-bg)] text-[var(--status-err)]'
-                }`}
-              >
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    engine.paused
-                      ? 'bg-[var(--status-warn)]'
-                      : engine.connected
-                      ? 'bg-[var(--status-ok)]'
-                      : 'bg-[var(--status-err)]'
-                  }`}
-                />
-                {engine.paused ? '已暂停' : engine.connected ? '控制面在线' : '重连中'}
-              </span>
-            </div>
-            <div className="text-[11px] text-[var(--text-muted)] font-mono-num truncate">
-              {engine.session.username} · #{engine.session.client_id} · {engine.session.master_url}
-            </div>
+          <div data-tauri-drag-region className="flex items-baseline gap-2 min-w-0 pointer-events-none">
+            <span className="text-[12px] font-semibold tracking-tight">MoFRP</span>
+            <span className="text-[10px] text-[var(--text-muted)] font-mono-num">
+              {engine?.version ? `v${engine.version}` : 'Desktop'}
+            </span>
           </div>
+          {loggedIn && (
+            <span
+              data-tauri-drag-region
+              className={`pointer-events-none ml-1 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-medium ${connectionTone.chip}`}
+            >
+              <span className={`w-1.5 h-1.5 rounded-full ${connectionTone.dot} ${engine?.connected && !engine?.paused ? 'status-pulse' : ''}`} />
+              {connectionTone.label}
+            </span>
+          )}
         </div>
 
-        <div className="flex items-center gap-1.5">
-          <button
-            onClick={() =>
-              (engine.paused ? ipc?.resume() : ipc?.pause())?.then(setEngine).catch(() => {})
-            }
-            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-xs font-medium border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] cursor-pointer"
-          >
-            {engine.paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
-            {engine.paused ? '恢复' : '暂停'}
-          </button>
-
-          <button
-            onClick={handleToggleAutostart}
-            title={autostart ? '已开启登录自启' : '点击开启登录自启（免 UAC）'}
-            className={`inline-flex items-center gap-1 h-8 px-2.5 rounded-lg text-xs border transition-colors cursor-pointer ${
-              autostart
-                ? 'border-[var(--status-ok)]/40 bg-[var(--status-ok-bg)] text-[var(--status-ok)]'
-                : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
-            }`}
-          >
-            <Power className="w-3.5 h-3.5" />
-            <span>自启</span>
-          </button>
-
+        <div className="flex items-center gap-0.5 pr-1.5">
           <button
             onClick={() => {
               setUpdateBanner(null);
               setUpdateModalOpen(true);
             }}
-            title={
-              updateCheck?.has_update
-                ? `发现新版本 ${updateCheck.latest_version}，点击更新`
-                : `当前版本 ${engine.version || ''}，点击检查更新`
-            }
-            className={`relative inline-flex items-center gap-1 h-8 px-2.5 rounded-lg text-xs border transition-colors cursor-pointer ${
-              updateCheck?.has_update
-                ? 'border-[var(--status-warn)]/50 bg-[var(--status-warn-bg)] text-[var(--status-warn)]'
-                : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
-            }`}
+            className="icon-btn relative"
+            title={updateCheck?.has_update ? `发现新版本 ${updateCheck.latest_version}，点击更新` : '检查客户端更新'}
           >
-            <ArrowUpCircle className="w-3.5 h-3.5" />
-            <span className="font-mono-num">{updateCheck?.has_update ? '有更新' : engine.version || '更新'}</span>
+            <ArrowUpCircle className="w-4 h-4" />
+            {updateCheck?.has_update && (
+              <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-[var(--status-warn)] ring-2 ring-[var(--bg-surface)]" />
+            )}
           </button>
-
-          <button
-            onClick={() => setDark((d) => !d)}
-            className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
-            title="浅/深色主题"
-          >
-            {dark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-          </button>
-
-          <button
-            onClick={() => {
-              if (confirm('退出当前账号并断开本机全部隧道？')) {
-                ipc?.logout().then(setEngine).catch(() => {});
-              }
-            }}
-            className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
-            title="退出登录"
-          >
-            <LogOut className="w-3.5 h-3.5" />
+          <button onClick={() => setDark((d) => !d)} className="icon-btn" title="浅 / 深色主题">
+            {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
           </button>
         </div>
+
+        <WindowControls />
       </header>
 
-      {/* Toolbar */}
-      <div className="shrink-0 px-4 py-3 flex items-center justify-between gap-2">
-        <div className="text-xs text-[var(--text-secondary)]">
-          账号隧道 <span className="font-mono-num font-medium text-[var(--text-primary)]">{tunnels.length}</span> 条 · 可用节点{' '}
-          <span className="font-mono-num font-medium text-[var(--text-primary)]">
-            {nodes.filter((n) => n.status === 'online').length}/{nodes.length}
-          </span>
-        </div>
-        <div className="flex items-center gap-2">
-          <button
-            onClick={loadMasterData}
-            className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg text-xs border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] cursor-pointer"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            刷新
-          </button>
-          <button
-            onClick={openCreate}
-            disabled={nodes.length === 0}
-            className="inline-flex items-center gap-1 h-8 px-3 rounded-lg text-xs font-medium bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)] cursor-pointer disabled:opacity-45"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            新建隧道
-          </button>
-        </div>
-      </div>
-
-      {/* Tunnels List */}
-      <div className="flex-1 overflow-y-auto px-4 pb-4 space-y-2.5">
-        {tunnels.length === 0 ? (
-          <div className="py-16 text-center rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)]">
-            <p className="text-sm font-medium">暂无账号隧道</p>
-            <p className="text-xs text-[var(--text-muted)] mt-1">
-              点击右上角「新建隧道」或在 Web 控制台添加映射，改动实时热更新生效
-            </p>
+      {/* Body */}
+      {bootErr ? (
+        <div className="flex-1 flex items-center justify-center p-6">
+          <div className="max-w-sm text-center space-y-3 pop-in">
+            <div className="w-11 h-11 mx-auto rounded-full bg-[var(--status-err-bg)] text-[var(--status-err)] flex items-center justify-center">
+              <AlertTriangle className="w-5 h-5" />
+            </div>
+            <div className="text-[13px] font-semibold">核心引擎初始化失败</div>
+            <p className="text-[11px] text-[var(--text-secondary)] font-mono-num break-all">{bootErr}</p>
           </div>
-        ) : (
-          tunnels.map((t) => {
-            const rt = runtimeStatusMap.get(t.id);
-            const liveStatus = !t.enabled || engine.paused ? 'stopped' : rt?.status || t.run_status;
-            const liveErr = rt?.error || t.last_error;
-            const ep = formatTunnelEndpoint(t);
-
-            const statusBadge =
-              liveStatus === 'running'
-                ? { cls: 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]', label: '运行中' }
-                : liveStatus === 'connecting'
-                ? { cls: 'bg-[var(--status-warn-bg)] text-[var(--status-warn)]', label: '连接中' }
-                : liveStatus === 'error'
-                ? { cls: 'bg-[var(--status-err-bg)] text-[var(--status-err)]', label: '异常' }
-                : { cls: 'bg-[var(--status-muted-bg)] text-[var(--status-muted)]', label: '已停止' };
-
-            return (
-              <div
-                key={t.id}
-                className="p-3.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-center justify-between gap-3 hover:border-[var(--border-strong)] transition-colors"
-              >
-                <div className="min-w-0 space-y-1">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-mono-num uppercase text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
-                      {t.protocol}
-                    </span>
-                    <span className="text-[13px] font-medium truncate">{t.name}</span>
-                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${statusBadge.cls}`}>
-                      {statusBadge.label}
-                    </span>
-                    <span className="text-[11px] text-[var(--text-muted)]">
-                      节点：{t.node?.name || `#${t.node_id}`}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-2 text-xs font-mono-num text-[var(--text-secondary)] flex-wrap">
-                    <span>
-                      {t.local_ip}:{t.local_port}
-                    </span>
-                    <span className="text-[var(--text-muted)]">→</span>
-                    <span className="text-[var(--text-primary)]">{ep}</span>
-                    <button
-                      onClick={() => copyEndpoint(t)}
-                      className="p-0.5 rounded hover:bg-[var(--bg-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-                      title="复制公网入口"
-                    >
-                      {copiedId === t.id ? (
-                        <Check className="w-3.5 h-3.5 text-[var(--status-ok)]" />
-                      ) : (
-                        <Copy className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                    <span className="text-[11px] text-[var(--text-muted)]">
-                      · {formatBytes(t.traffic_in_bytes + t.traffic_out_bytes)}
-                    </span>
-                  </div>
-
-                  {liveErr && (
-                    <div className="text-[11px] text-[var(--status-err)] truncate" title={liveErr}>
-                      {liveErr}
-                    </div>
-                  )}
+        </div>
+      ) : !engine ? (
+        <div className="flex-1 flex items-center justify-center">
+          <div className="flex flex-col items-center gap-3.5">
+            <div className="brand-mark w-10 h-10 rounded-xl flex items-center justify-center animate-pulse">
+              <svg width="16" height="16" viewBox="0 0 12 12" fill="none">
+                <path
+                  d="M2 9.5V2.5l4 4.5 4-4.5v7"
+                  stroke="white"
+                  strokeWidth="1.4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </div>
+            <span className="text-[11px] text-[var(--text-muted)] tracking-wide">正在启动内存隧道引擎…</span>
+          </div>
+        </div>
+      ) : !loggedIn || !engine.session ? (
+        // ------------------------------ Login ------------------------------
+        <div className="flex-1 min-h-0 overflow-y-auto scroll-area login-bg relative">
+          <div className="relative min-h-full flex flex-col items-center justify-center px-6 py-10">
+            <div className="w-full max-w-[380px] rise-in">
+              <div className="text-center mb-6">
+                <div className="brand-mark w-12 h-12 rounded-2xl mx-auto flex items-center justify-center mb-4">
+                  <svg width="20" height="20" viewBox="0 0 12 12" fill="none">
+                    <path
+                      d="M2 9.5V2.5l4 4.5 4-4.5v7"
+                      stroke="white"
+                      strokeWidth="1.3"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
                 </div>
+                <h1 className="text-[19px] font-semibold tracking-tight">MoFRP</h1>
+                <p className="mt-1 text-[11.5px] text-[var(--text-secondary)]">纯内存内网穿透 · 桌面客户端</p>
+              </div>
 
-                <div className="shrink-0 flex items-center gap-1.5">
+              <form
+                onSubmit={handleLogin}
+                className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-5 space-y-4 shadow-[0_24px_70px_-40px_rgba(0,0,0,0.35)]"
+              >
+                <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
                   <button
                     type="button"
-                    role="switch"
-                    aria-checked={t.enabled}
-                    onClick={async () => {
-                      await masterApi?.toggleTunnel(t.id);
-                      await loadMasterData();
+                    onClick={() => {
+                      setLoginErr('');
+                      setLoginMode('code');
                     }}
-                    className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors cursor-pointer ${
-                      t.enabled ? 'bg-[var(--status-ok)]' : 'bg-[var(--border-strong)]'
+                    className={`h-7 rounded-lg text-[11px] font-medium transition-all cursor-pointer ${
+                      loginMode === 'code'
+                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm border border-[var(--border-subtle)]'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                     }`}
                   >
-                    <span
-                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
-                        t.enabled ? 'translate-x-4.5' : 'translate-x-1'
-                      }`}
-                    />
+                    一键启动码
                   </button>
                   <button
-                    onClick={() => openEdit(t)}
-                    className="h-7 w-7 inline-flex items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
-                    title="编辑"
-                  >
-                    <Pencil className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    onClick={async () => {
-                      if (!confirm(`确定删除隧道「${t.name}」吗？`)) return;
-                      await masterApi?.deleteTunnel(t.id);
-                      await loadMasterData();
+                    type="button"
+                    onClick={() => {
+                      setLoginErr('');
+                      setLoginMode('password');
                     }}
-                    className="h-7 w-7 inline-flex items-center justify-center rounded-lg text-[var(--status-err)] hover:bg-[var(--status-err-bg)] cursor-pointer"
-                    title="删除"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            );
-          })
-        )}
-      </div>
-
-      {/* Collapsible Live Log Drawer */}
-      <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-        <button
-          onClick={() => setLogsOpen((v) => !v)}
-          className="w-full h-9 px-4 flex items-center justify-between text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-        >
-          <span className="inline-flex items-center gap-1.5">
-            <Terminal className="w-3.5 h-3.5" />
-            <span>实时运行日志</span>
-            <span className="font-mono-num text-[11px] text-[var(--text-muted)]">({logs.length})</span>
-          </span>
-          {logsOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
-        </button>
-
-        {logsOpen && (
-          <div className="h-44 overflow-y-auto px-4 pb-3 pt-1 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] font-mono-num text-[11px] space-y-1">
-            {logs.length === 0 ? (
-              <div className="text-[var(--text-muted)]">暂无日志</div>
-            ) : (
-              logs.map((l, idx) => (
-                <div key={idx} className="flex gap-2 leading-relaxed">
-                  <span className="text-[var(--text-muted)] shrink-0">{l.time}</span>
-                  <span
-                    className={`uppercase shrink-0 w-10 ${
-                      l.level === 'error'
-                        ? 'text-[var(--status-err)]'
-                        : l.level === 'warn'
-                        ? 'text-[var(--status-warn)]'
-                        : 'text-[var(--status-ok)]'
+                    className={`h-7 rounded-lg text-[11px] font-medium transition-all cursor-pointer ${
+                      loginMode === 'password'
+                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm border border-[var(--border-subtle)]'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                     }`}
                   >
-                    {l.level}
-                  </span>
-                  <span className="text-[var(--text-primary)] break-all">{l.message}</span>
+                    账号密码
+                  </button>
                 </div>
-              ))
-            )}
-            <div ref={logsEndRef} />
-          </div>
-        )}
-      </div>
 
-      {/* Create / Edit Tunnel Modal */}
-      {modalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/35 backdrop-blur-[2px]">
-          <div className="w-full max-w-md rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] overflow-hidden shadow-lg">
-            <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)]">
-              <span className="text-xs font-semibold">
-                {editing ? `编辑隧道 · ${editing.name}` : '新建隧道'}
-              </span>
-              <button
-                onClick={() => setModalOpen(false)}
-                className="p-1 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
+                {loginMode === 'code' ? (
+                  <>
+                    <Field label="一键启动码">
+                      <textarea
+                        rows={3}
+                        value={launchCode}
+                        onChange={(e) => setLaunchCode(e.target.value)}
+                        placeholder="粘贴 Master 账户列表生成的一键启动码（mofrp1_...）"
+                        className="w-full p-2.5 rounded-lg text-xs font-mono-num bg-[var(--bg-surface)] border border-[var(--border-subtle)] transition-colors placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--border-strong)] resize-none break-all"
+                        required
+                      />
+                    </Field>
+                    <Field label="设备名称（可选）">
+                      <input
+                        value={deviceName}
+                        onChange={(e) => setDeviceName(e.target.value)}
+                        placeholder="默认使用当前计算机名"
+                        className="w-full h-9 px-3 rounded-lg text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] transition-colors placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--border-strong)]"
+                      />
+                    </Field>
+                  </>
+                ) : (
+                  <>
+                    <Field label="管理服务器地址">
+                      <input
+                        value={masterUrl}
+                        onChange={(e) => setMasterUrl(e.target.value)}
+                        placeholder="https://frp.example.com"
+                        className="w-full h-9 px-3 rounded-lg text-xs font-mono-num bg-[var(--bg-surface)] border border-[var(--border-subtle)] transition-colors placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--border-strong)]"
+                        required
+                      />
+                    </Field>
+                    <Field label="账号">
+                      <input
+                        value={username}
+                        onChange={(e) => setUsername(e.target.value)}
+                        placeholder="输入用户名"
+                        className="w-full h-9 px-3 rounded-lg text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] transition-colors placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--border-strong)]"
+                        required
+                      />
+                    </Field>
+                    <Field label="密码">
+                      <input
+                        type="password"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="输入密码"
+                        className="w-full h-9 px-3 rounded-lg text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] transition-colors placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--border-strong)]"
+                        required
+                      />
+                    </Field>
+                    <Field label="设备名称（可选）">
+                      <input
+                        value={deviceName}
+                        onChange={(e) => setDeviceName(e.target.value)}
+                        placeholder="默认使用当前计算机名"
+                        className="w-full h-9 px-3 rounded-lg text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] transition-colors placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--border-strong)]"
+                      />
+                    </Field>
+                  </>
+                )}
 
-            <form onSubmit={handleSaveTunnel} className="p-4 space-y-3">
-              <div className="grid grid-cols-2 gap-3">
-                <Field label="隧道名称">
-                  <input
-                    value={form.name}
-                    onChange={(e) => setForm({ ...form, name: e.target.value })}
-                    placeholder="如：本地 API"
-                    className="w-full h-8 px-2.5 rounded-lg text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)]"
-                    required
-                  />
-                </Field>
-                <Field label="协议">
-                  <select
-                    value={form.protocol}
-                    onChange={(e) => setForm({ ...form, protocol: e.target.value as TunnelProtocol })}
-                    className="w-full h-8 px-2.5 rounded-lg text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)]"
-                  >
-                    <option value="tcp">TCP</option>
-                    <option value="udp">UDP</option>
-                    <option value="http">HTTP (泛子域名)</option>
-                    <option value="https">HTTPS (泛子域名)</option>
-                  </select>
-                </Field>
-              </div>
-
-              <Field label="目标节点">
-                <select
-                  value={form.node_id}
-                  onChange={(e) => setForm({ ...form, node_id: Number(e.target.value) })}
-                  className="w-full h-8 px-2.5 rounded-lg text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)]"
-                  required
-                >
-                  {nodes.map((n) => (
-                    <option key={n.id} value={n.id}>
-                      {n.name} ({n.status === 'online' ? '在线' : '离线'})
-                    </option>
-                  ))}
-                </select>
-              </Field>
-
-              <div className="grid grid-cols-2 gap-3">
-                <Field label="本地 IP">
-                  <input
-                    value={form.local_ip}
-                    onChange={(e) => setForm({ ...form, local_ip: e.target.value })}
-                    className="w-full h-8 px-2.5 rounded-lg text-xs font-mono-num bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
-                    required
-                  />
-                </Field>
-                <Field label="本地端口">
-                  <input
-                    type="number"
-                    min={1}
-                    max={65535}
-                    value={form.local_port}
-                    onChange={(e) => setForm({ ...form, local_port: Number(e.target.value) })}
-                    className="w-full h-8 px-2.5 rounded-lg text-xs font-mono-num bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
-                    required
-                  />
-                </Field>
-              </div>
-
-              {!isWebProto ? (
-                <Field label={`远程端口 (0=自动分配 · 允许 ${selectedNode?.allow_ports || '—'})`}>
-                  <input
-                    type="number"
-                    min={0}
-                    max={65535}
-                    value={form.remote_port}
-                    onChange={(e) => setForm({ ...form, remote_port: Number(e.target.value) })}
-                    className="w-full h-8 px-2.5 rounded-lg text-xs font-mono-num bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
-                  />
-                </Field>
-              ) : (
-                <Field
-                  label={`泛子域名前缀（HTTP+HTTPS 共用：${form.subdomain || '<prefix>'}.${selectedNode?.subdomain_host || '未配置'}）`}
-                >
-                  <input
-                    value={form.subdomain}
-                    onChange={(e) => setForm({ ...form, subdomain: e.target.value.toLowerCase() })}
-                    placeholder="demo-app"
-                    className="w-full h-8 px-2.5 rounded-lg text-xs font-mono-num bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
-                    required
-                  />
-                </Field>
-              )}
-
-              {(checkingTarget || checkRes) && (
-                <div
-                  className={`px-3 py-2 rounded-lg text-xs border space-y-1 ${
-                    checkingTarget
-                      ? 'bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-[var(--border-subtle)]'
-                      : checkRes?.valid
-                      ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok)] border-[var(--status-ok)]/30'
-                      : 'bg-[var(--status-err-bg)] text-[var(--status-err)] border-[var(--status-err)]/30'
-                  }`}
-                >
-                  <div className="flex items-start gap-1.5">
-                    {checkingTarget ? (
-                      <RefreshCw className="w-3.5 h-3.5 shrink-0 mt-0.5 animate-spin" />
-                    ) : checkRes?.valid ? (
-                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                    ) : (
-                      <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                    )}
-                    <span>{checkingTarget ? '正在校验端口 / 域名前缀有效性...' : checkRes?.message}</span>
+                {loginErr && (
+                  <div className="px-3 py-2 rounded-lg text-xs bg-[var(--status-err-bg)] text-[var(--status-err)]">
+                    {loginErr}
                   </div>
-                  {!checkingTarget && checkRes?.warning && (
-                    <div className="flex items-start gap-1.5 text-[11px] text-[var(--status-warn)] bg-[var(--status-warn-bg)] px-2 py-1.5 rounded mt-1">
-                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                      <span>{checkRes.warning}</span>
-                    </div>
-                  )}
-                </div>
-              )}
+                )}
 
-              {formErr && (
-                <div className="px-3 py-2 rounded-lg text-xs bg-[var(--status-err-bg)] text-[var(--status-err)]">
-                  {formErr}
-                </div>
-              )}
-
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setModalOpen(false)}
-                  className="h-8 px-3 rounded-lg text-xs border border-[var(--border-subtle)] hover:bg-[var(--bg-subtle)] cursor-pointer"
-                >
-                  取消
-                </button>
                 <button
                   type="submit"
-                  disabled={saving || checkingTarget || (checkRes !== null && !checkRes.valid)}
-                  className="h-8 px-3.5 rounded-lg text-xs font-medium bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)] cursor-pointer disabled:opacity-45"
+                  disabled={loggingIn}
+                  className="w-full h-10 rounded-xl text-[12px] font-medium bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)] active:scale-[0.995] transition-all cursor-pointer disabled:opacity-50"
                 >
-                  {saving ? '保存中...' : '保存并立即生效'}
+                  {loggingIn ? '登录并连接中...' : loginMode === 'code' ? '一键登录' : '登录'}
+                </button>
+              </form>
+
+              <p className="mt-4 text-center text-[10.5px] text-[var(--text-muted)] leading-relaxed">
+                启动码由 Master 控制台生成 · 隧道数据仅保存在本机内存
+              </p>
+            </div>
+          </div>
+        </div>
+      ) : (
+        // ------------------------------ Console ------------------------------
+        <div className="flex-1 min-h-0 flex flex-col">
+          <div className="flex-1 min-h-0 overflow-y-auto scroll-area">
+            <div className="w-full max-w-[1080px] mx-auto px-5 pt-5 pb-5">
+              {/* Hero */}
+              <section className="hero-card relative overflow-hidden rounded-2xl border border-[var(--border-subtle)] p-4 rise-in">
+                <div className="pointer-events-none absolute inset-0" style={{ background: 'var(--hero-glow)' }} />
+                <div className="relative flex items-start justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="text-[15px] font-semibold tracking-tight truncate">
+                        {engine.session.device_name}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] text-[var(--text-muted)] font-mono-num truncate">
+                      {engine.session.username} · #{engine.session.client_id} · {engine.session.master_url}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      onClick={() =>
+                        (engine.paused ? ipc?.resume() : ipc?.pause())?.then(setEngine).catch(() => {})
+                      }
+                      className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer"
+                    >
+                      {engine.paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                      {engine.paused ? '恢复' : '暂停'}
+                    </button>
+
+                    <button
+                      onClick={handleToggleAutostart}
+                      title={autostart ? '已开启登录自启' : '点击开启登录自启（免 UAC）'}
+                      className={`relative inline-flex items-center justify-center w-[30px] h-[30px] rounded-lg border transition-colors cursor-pointer ${
+                        autostart
+                          ? 'border-[var(--status-ok)]/40 bg-[var(--status-ok-bg)] text-[var(--status-ok)]'
+                          : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
+                      }`}
+                    >
+                      <Power className="w-3.5 h-3.5" />
+                      {autostart && (
+                        <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-[var(--status-ok)] ring-2 ring-[var(--bg-surface)]" />
+                      )}
+                    </button>
+
+                    <button
+                      onClick={() => {
+                        if (confirm('退出当前账号并断开本机全部隧道？')) {
+                          ipc?.logout().then(setEngine).catch(() => {});
+                        }
+                      }}
+                      className="icon-btn"
+                      title="退出登录"
+                    >
+                      <LogOut className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="relative mt-4 grid grid-cols-3 gap-2">
+                  <Stat icon={Activity} label="运行中隧道" value={`${runningTunnels}/${tunnels.length}`} />
+                  <Stat icon={Server} label="在线节点" value={`${onlineNodes}/${nodes.length}`} />
+                  <Stat icon={ArrowDownUp} label="累计流量" value={formatBytes(totalTraffic)} />
+                </div>
+              </section>
+
+              {/* Toolbar */}
+              <div className="mt-5 mb-2.5 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h2 className="text-[12.5px] font-semibold tracking-tight">我的隧道</h2>
+                  <span className="px-1.5 py-0.5 rounded-md bg-[var(--bg-subtle)] border border-[var(--border-subtle)] text-[10px] font-mono-num text-[var(--text-secondary)]">
+                    {tunnels.length}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={loadMasterData}
+                    title="刷新列表"
+                    className="inline-flex items-center justify-center w-8 h-8 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    onClick={openCreate}
+                    disabled={nodes.length === 0}
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-[11px] font-medium bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)] transition-colors cursor-pointer disabled:opacity-45"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    新建隧道
+                  </button>
+                </div>
+              </div>
+
+              {/* Tunnels */}
+              {tunnels.length === 0 ? (
+                <div className="py-16 px-6 text-center rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)]">
+                  <div className="w-11 h-11 mx-auto rounded-xl bg-[var(--bg-subtle)] text-[var(--text-muted)] flex items-center justify-center mb-3">
+                    <Cable className="w-5 h-5" />
+                  </div>
+                  <p className="text-[13px] font-medium">暂无账号隧道</p>
+                  <p className="text-[11px] text-[var(--text-muted)] mt-1 max-w-[320px] mx-auto leading-relaxed">
+                    点击「新建隧道」，或在 Web 控制台添加映射，改动会实时热更新到本机
+                  </p>
+                  <button
+                    onClick={openCreate}
+                    disabled={nodes.length === 0}
+                    className="mt-4 inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer disabled:opacity-45"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    新建隧道
+                  </button>
+                </div>
+              ) : (
+                <div className="grid gap-2.5 lg:grid-cols-2">
+                  {tunnels.map((t) => {
+                    const rt = runtimeStatusMap.get(t.id);
+                    const liveStatus = !t.enabled || engine.paused ? 'stopped' : rt?.status || t.run_status;
+                    const liveErr = rt?.error || t.last_error;
+                    const ep = formatTunnelEndpoint(t);
+
+                    const statusBadge =
+                      liveStatus === 'running'
+                        ? {
+                            cls: 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]',
+                            dot: 'bg-[var(--status-ok)] status-pulse',
+                            label: '运行中',
+                          }
+                        : liveStatus === 'connecting'
+                        ? {
+                            cls: 'bg-[var(--status-warn-bg)] text-[var(--status-warn)]',
+                            dot: 'bg-[var(--status-warn)] status-pulse',
+                            label: '连接中',
+                          }
+                        : liveStatus === 'error'
+                        ? {
+                            cls: 'bg-[var(--status-err-bg)] text-[var(--status-err)]',
+                            dot: 'bg-[var(--status-err)]',
+                            label: '异常',
+                          }
+                        : {
+                            cls: 'bg-[var(--status-muted-bg)] text-[var(--status-muted)]',
+                            dot: 'bg-[var(--status-muted)]',
+                            label: '已停止',
+                          };
+
+                    return (
+                      <div
+                        key={t.id}
+                        className="tunnel-card group rounded-xl border border-[var(--border-subtle)] p-3.5 flex items-start gap-3 hover:border-[var(--border-strong)]"
+                      >
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-mono-num uppercase text-[9.5px] font-semibold tracking-[0.06em] px-1.5 py-0.5 rounded-md bg-[var(--bg-subtle)] border border-[var(--border-subtle)] text-[var(--text-secondary)]">
+                              {t.protocol}
+                            </span>
+                            <span className="text-[13px] font-medium truncate max-w-[190px]">{t.name}</span>
+                            <span
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9.5px] font-medium ${statusBadge.cls}`}
+                            >
+                              <span className={`w-1 h-1 rounded-full ${statusBadge.dot}`} />
+                              {statusBadge.label}
+                            </span>
+                            <span className="text-[10.5px] text-[var(--text-muted)] truncate">
+                              · {t.node?.name || `节点 #${t.node_id}`}
+                            </span>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 text-[11.5px] font-mono-num text-[var(--text-secondary)] min-w-0">
+                            <span className="truncate">{t.local_ip}:{t.local_port}</span>
+                            <span className="text-[var(--text-muted)] shrink-0">→</span>
+                            <span className="text-[var(--text-primary)] truncate">{ep}</span>
+                            <button
+                              onClick={() => copyEndpoint(t)}
+                              className="shrink-0 p-0.5 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer"
+                              title="复制公网入口"
+                            >
+                              {copiedId === t.id ? (
+                                <Check className="w-3.5 h-3.5 text-[var(--status-ok)]" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 text-[10.5px] text-[var(--text-muted)] min-w-0">
+                            <ArrowDownUp className="w-3 h-3 shrink-0" />
+                            <span className="font-mono-num shrink-0">
+                              {formatBytes(t.traffic_in_bytes + t.traffic_out_bytes)}
+                            </span>
+                            {liveErr && (
+                              <span className="text-[var(--status-err)] truncate" title={liveErr}>
+                                · {liveErr}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="shrink-0 flex items-center gap-1">
+                          <Switch
+                            checked={t.enabled}
+                            onChange={async () => {
+                              await masterApi?.toggleTunnel(t.id);
+                              await loadMasterData();
+                            }}
+                          />
+                          <button onClick={() => openEdit(t)} className="icon-btn w-7 h-7" title="编辑">
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            onClick={async () => {
+                              if (!confirm(`确定删除隧道「${t.name}」吗？`)) return;
+                              await masterApi?.deleteTunnel(t.id);
+                              await loadMasterData();
+                            }}
+                            className="icon-btn danger w-7 h-7"
+                            title="删除"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Live log drawer */}
+          <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+            <div className="h-9 pl-4 pr-2 flex items-center justify-between">
+              <button
+                onClick={() => setLogsOpen((v) => !v)}
+                className="flex-1 h-full flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+              >
+                <Terminal className="w-3.5 h-3.5" />
+                <span>实时运行日志</span>
+                <span className="font-mono-num text-[10px] text-[var(--text-muted)]">({logs.length})</span>
+              </button>
+              <div className="flex items-center gap-0.5">
+                {logsOpen && logs.length > 0 && (
+                  <button
+                    onClick={() => setLogs([])}
+                    className="inline-flex items-center justify-center h-6 px-1.5 rounded-md text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer"
+                    title="清空本地日志显示"
+                  >
+                    清空
+                  </button>
+                )}
+                <button
+                  onClick={() => setLogsOpen((v) => !v)}
+                  className="inline-flex items-center justify-center w-6 h-6 rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer"
+                  title={logsOpen ? '收起日志' : '展开日志'}
+                >
+                  {logsOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
                 </button>
               </div>
-            </form>
+            </div>
+
+            {logsOpen && (
+              <div className="h-48 overflow-y-auto scroll-area px-4 pb-3 pt-1.5 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] font-mono-num text-[11px]">
+                {logs.length === 0 ? (
+                  <div className="text-[var(--text-muted)] py-3">暂无日志</div>
+                ) : (
+                  logs.map((l, idx) => {
+                    const lvl =
+                      l.level === 'error'
+                        ? 'bg-[var(--status-err-bg)] text-[var(--status-err)]'
+                        : l.level === 'warn'
+                        ? 'bg-[var(--status-warn-bg)] text-[var(--status-warn)]'
+                        : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]';
+                    return (
+                      <div key={idx} className="flex items-start gap-2 leading-[1.7] py-0.5">
+                        <span className="text-[var(--text-muted)] shrink-0 tabular-nums">{l.time}</span>
+                        <span
+                          className={`shrink-0 mt-[2px] px-1 rounded text-[8.5px] font-semibold uppercase tracking-wider ${lvl}`}
+                        >
+                          {l.level}
+                        </span>
+                        <span className="text-[var(--text-primary)] break-all selectable">{l.message}</span>
+                      </div>
+                    );
+                  })
+                )}
+                <div ref={logsEndRef} />
+              </div>
+            )}
           </div>
         </div>
       )}
 
       {renderUpdateModal()}
+      {renderTunnelModal()}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Small UI primitives
+// ---------------------------------------------------------------------------
+
+function WindowControls() {
+  const inTauri = useMemo(() => isTauri(), []);
+  const [maximized, setMaximized] = useState(false);
+
+  useEffect(() => {
+    if (!inTauri) return;
+    const win = getCurrentWindow();
+    let unlisten: (() => void) | undefined;
+    const sync = () => {
+      win.isMaximized().then(setMaximized).catch(() => {});
+    };
+    sync();
+    win.onResized(sync)
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => unlisten?.();
+  }, [inTauri]);
+
+  if (!inTauri) return null;
+  const win = getCurrentWindow();
+
+  return (
+    <div className="flex items-stretch shrink-0">
+      <button
+        type="button"
+        className="win-btn"
+        title="最小化"
+        onClick={() => {
+          win.minimize().catch(() => {});
+        }}
+      >
+        <Minus className="w-4 h-4" />
+      </button>
+      <button
+        type="button"
+        className="win-btn"
+        title={maximized ? '还原' : '最大化'}
+        onClick={() => {
+          win.toggleMaximize().catch(() => {});
+        }}
+      >
+        {maximized ? <Copy className="w-3.5 h-3.5" /> : <Square className="w-3.5 h-3.5" />}
+      </button>
+      <button
+        type="button"
+        className="win-btn close"
+        title="关闭到托盘（隧道继续运行）"
+        onClick={() => {
+          win.close().catch(() => {});
+        }}
+      >
+        <X className="w-4 h-4" />
+      </button>
+    </div>
+  );
+}
+
+function Switch({
+  checked,
+  onChange,
+  disabled,
+}: {
+  checked: boolean;
+  onChange: () => void | Promise<void>;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      disabled={disabled}
+      onClick={onChange}
+      className={`relative inline-flex h-[18px] w-8 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-50 ${
+        checked ? 'bg-[var(--status-ok)]' : 'bg-[var(--border-strong)]'
+      }`}
+    >
+      <span
+        className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-sm transition-transform ${
+          checked ? 'translate-x-[17px]' : 'translate-x-[3px]'
+        }`}
+      />
+    </button>
+  );
+}
+
+function Stat({
+  icon: Icon,
+  label,
+  value,
+}: {
+  icon: React.ComponentType<{ className?: string }>;
+  label: string;
+  value: string;
+}) {
+  return (
+    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-3 py-2.5 flex items-center gap-2.5 min-w-0">
+      <div className="w-7 h-7 rounded-lg bg-[var(--bg-subtle)] text-[var(--text-secondary)] flex items-center justify-center shrink-0">
+        <Icon className="w-3.5 h-3.5" />
+      </div>
+      <div className="min-w-0">
+        <div className="text-[14px] font-semibold font-mono-num leading-tight truncate">{value}</div>
+        <div className="text-[9.5px] uppercase tracking-[0.08em] text-[var(--text-muted)] truncate">{label}</div>
+      </div>
     </div>
   );
 }
@@ -1299,7 +1523,7 @@ export default function App() {
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <label className="block space-y-1">
-      <span className="block text-[11px] font-medium text-[var(--text-secondary)]">{label}</span>
+      <span className="block text-[10.5px] font-medium text-[var(--text-secondary)]">{label}</span>
       {children}
     </label>
   );

@@ -18,6 +18,7 @@ import (
 	"mofrp/internal/master/store"
 	"mofrp/pkg/crypto"
 	"mofrp/pkg/protocol"
+	"mofrp/pkg/release"
 	"mofrp/pkg/version"
 )
 
@@ -34,18 +35,20 @@ var StandardReleaseAssets = []string{
 }
 
 type UpdateCheckResult struct {
-	CurrentVersion  string   `json:"current_version"`
-	LatestVersion   string   `json:"latest_version"`
-	SyncedVersion   string   `json:"synced_version"`
-	HasUpdate       bool     `json:"has_update"`
-	ReleaseURL      string   `json:"release_url"`
-	ReleaseNotes    string   `json:"release_notes"`
-	PublishedAt     string   `json:"published_at"`
-	Assets          []string `json:"assets"`
-	UseGitHubMirror bool     `json:"use_github_mirror"`
-	GitHubMirror    string   `json:"github_mirror"`
-	GitHubRepo      string   `json:"github_repo"`
-	UpdateProxyURL  string   `json:"update_proxy_url"`
+	CurrentVersion   string             `json:"current_version"`
+	LatestVersion    string             `json:"latest_version"`
+	SyncedVersion    string             `json:"synced_version"`
+	HasUpdate        bool               `json:"has_update"`
+	ComponentChanged bool               `json:"component_changed"`
+	Components       release.Components `json:"components"`
+	ReleaseURL       string             `json:"release_url"`
+	ReleaseNotes     string             `json:"release_notes"`
+	PublishedAt      string             `json:"published_at"`
+	Assets           []string           `json:"assets"`
+	UseGitHubMirror  bool               `json:"use_github_mirror"`
+	GitHubMirror     string             `json:"github_mirror"`
+	GitHubRepo       string             `json:"github_repo"`
+	UpdateProxyURL   string             `json:"update_proxy_url"`
 }
 
 type DownloadItem struct {
@@ -207,20 +210,48 @@ func (s *MasterService) CheckLatestRelease(useMirror *bool, mirrorURL string, pr
 		assets = append(assets, "SHA256SUMS")
 	}
 
+	// A release that only changed the node or client must not ask the Master
+	// operator to redeploy the Master. Missing manifests keep the old
+	// version-only behaviour.
+	components := release.Components{}
+	componentChanged := true
+	if m, mErr := fetchReleaseManifest(repo, latestTag, use, mirror, proxy); mErr == nil {
+		components = m.Components
+		componentChanged = m.Changed("master")
+	}
+
 	return &UpdateCheckResult{
-		CurrentVersion:  version.Version,
-		LatestVersion:   latestTag,
-		SyncedVersion:   synced,
-		HasUpdate:       latestTag != "" && latestTag != version.Version,
-		ReleaseURL:      fmt.Sprintf("https://github.com/%s/releases/tag/%s", repo, latestTag),
-		ReleaseNotes:    releaseNotes,
-		PublishedAt:     publishedAt,
-		Assets:          assets,
-		UseGitHubMirror: use,
-		GitHubMirror:    mirror,
-		GitHubRepo:      repo,
-		UpdateProxyURL:  proxy,
+		CurrentVersion:   version.Version,
+		LatestVersion:    latestTag,
+		SyncedVersion:    synced,
+		HasUpdate:        latestTag != "" && latestTag != version.Version && componentChanged,
+		ComponentChanged: componentChanged,
+		Components:       components,
+		ReleaseURL:       fmt.Sprintf("https://github.com/%s/releases/tag/%s", repo, latestTag),
+		ReleaseNotes:     releaseNotes,
+		PublishedAt:      publishedAt,
+		Assets:           assets,
+		UseGitHubMirror:  use,
+		GitHubMirror:     mirror,
+		GitHubRepo:       repo,
+		UpdateProxyURL:   proxy,
 	}, nil
+}
+
+// fetchReleaseManifest loads components.json from a GitHub release. Releases
+// published before manifests existed return an error; callers then fall back
+// to plain version comparison.
+func fetchReleaseManifest(repo, tag string, useMirror bool, mirror, proxy string) (*release.Manifest, error) {
+	tag = strings.TrimSpace(tag)
+	if tag == "" {
+		return nil, errors.New("empty release tag")
+	}
+	raw := fmt.Sprintf("https://github.com/%s/releases/download/%s/components.json", repo, tag)
+	b, err := httpDownloadBytes(applyGitHubMirror(raw, useMirror, mirror), proxy, 20*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return release.ParseManifest(b)
 }
 
 func discoverLatestTagViaRedirect(repo string, useMirror bool, mirrorBase, proxyURL string) (string, error) {
@@ -274,6 +305,9 @@ func (s *MasterService) syncReleaseBinariesLocked(tag string, useMirror *bool, m
 	if err := os.MkdirAll(s.DownloadsDir, 0o755); err != nil {
 		return nil, err
 	}
+
+	// Best-effort: tell node/client UIs which artifacts this release really changed.
+	manifest, _ := fetchReleaseManifest(repo, tag, use, mirror, proxy)
 
 	baseRaw := fmt.Sprintf("https://github.com/%s/releases/download/%s/", repo, tag)
 	sumsURL := applyGitHubMirror(baseRaw+"SHA256SUMS", use, mirror)
@@ -335,9 +369,17 @@ func (s *MasterService) syncReleaseBinariesLocked(tag string, useMirror *bool, m
 		_ = os.Rename(sumsTmp, filepath.Join(s.DownloadsDir, "SHA256SUMS"))
 	}
 
-	// Persist synced version, mirror & proxy preference
+	// Persist synced version, component flags, mirror & proxy preference.
 	if cfg, err := s.Store.GetSettings(); err == nil {
 		cfg.SyncedVersion = tag
+		if manifest != nil {
+			if b, mErr := json.Marshal(manifest.Components); mErr == nil {
+				cfg.SyncedComponents = string(b)
+			}
+		} else {
+			// Unknown metadata must not suppress node update prompts.
+			cfg.SyncedComponents = ""
+		}
 		cfg.UseGitHubMirror = use
 		cfg.GitHubMirror = mirror
 		cfg.UpdateProxyURL = proxy

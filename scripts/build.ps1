@@ -46,7 +46,9 @@ Remove-Item Env:GOOS -ErrorAction SilentlyContinue
 Remove-Item Env:GOARCH -ErrorAction SilentlyContinue
 
 if (-not $SkipDesktop) {
-    Write-Host "==> [4/4] Staging Sidecar & Building Windows Tauri v2 Desktop App..." -ForegroundColor Cyan
+    Write-Host "==> [4/4] Syncing desktop version, staging Sidecar & building Tauri v2 app..." -ForegroundColor Cyan
+    node "$Root\scripts\sync-version.mjs"
+    if ($LASTEXITCODE -ne 0) { throw "Version sync failed" }
     $binDir = "$Root\apps\desktop\src-tauri\binaries"
     New-Item -ItemType Directory -Force -Path $binDir | Out-Null
     Copy-Item -Force "$Root\bin\mofrp-client.exe" "$binDir\mofrp-client-x86_64-pc-windows-msvc.exe"

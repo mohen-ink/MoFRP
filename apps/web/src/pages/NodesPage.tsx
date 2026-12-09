@@ -12,7 +12,13 @@ import {
   Activity,
   ScrollText,
 } from 'lucide-react';
-import { formatBytes, formatTime, type Node, type NodeLogEntry } from '@mofrp/shared';
+import {
+  formatBytes,
+  formatTime,
+  type Node,
+  type NodeLogEntry,
+  type SyncedComponents,
+} from '@mofrp/shared';
 import { useAuth } from '../context/AuthContext';
 import {
   Button,
@@ -35,6 +41,7 @@ export function NodesPage() {
   const [err, setErr] = useState('');
   const [saving, setSaving] = useState(false);
   const [syncedVersion, setSyncedVersion] = useState('');
+  const [syncedComponents, setSyncedComponents] = useState<SyncedComponents | null>(null);
   const [masterVersion, setMasterVersion] = useState('');
   const [updatingNodeId, setUpdatingNodeId] = useState<number | null>(null);
 
@@ -69,6 +76,7 @@ export function NodesPage() {
         if (ver) {
           setMasterVersion(ver.version || '');
           setSyncedVersion(ver.synced_version || '');
+          setSyncedComponents(ver.synced_components || null);
         }
       }
     } catch {
@@ -328,13 +336,22 @@ export function NodesPage() {
                         n.update_status === 'downloading' ||
                         n.update_status === 'verifying' ||
                         n.update_status === 'restarting';
+                      // A synced release that did not touch node code is not an
+                      // update prompt, even though the version string differs.
+                      const nodeChanged = syncedComponents?.node ?? true;
+                      const hasNodeUpdate =
+                        Boolean(syncedVersion) && n.version !== syncedVersion && nodeChanged;
                       return (
                         <Button
-                          variant={syncedVersion && n.version !== syncedVersion ? 'primary' : 'secondary'}
+                          variant={hasNodeUpdate ? 'primary' : 'secondary'}
                           size="sm"
                           disabled={updatingNodeId === n.id || otaInProgress}
                           onClick={() => handleNodeOTA(n)}
-                          title="从 Master 内置下载仓一键更新此节点"
+                          title={
+                            nodeChanged
+                              ? '从 Master 内置下载仓一键更新此节点'
+                              : '本版节点端无变更；仍可手动重新部署'
+                          }
                         >
                           <ArrowUpCircle className="w-3.5 h-3.5" />
                           {updatingNodeId === n.id ? '下发中...' : otaInProgress ? '更新中...' : '一键更新'}

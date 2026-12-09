@@ -50,6 +50,7 @@ type SystemSetting struct {
 	UseGitHubMirror       bool      `gorm:"not null;default:true" json:"use_github_mirror"`
 	UpdateProxyURL        string    `gorm:"size:255" json:"update_proxy_url"`
 	SyncedVersion         string    `gorm:"size:32" json:"synced_version"`
+	SyncedComponents      string    `gorm:"size:255" json:"synced_components"` // JSON of release.Components
 	DownloadBaseURL       string    `gorm:"size:255" json:"download_base_url"`
 	UpdatedAt             time.Time `json:"updated_at"`
 }
@@ -62,9 +63,9 @@ type User struct {
 	LaunchKeyHash     string    `gorm:"size:128;index" json:"-"`
 	Role              string    `gorm:"size:16;not null;default:user" json:"role"`
 	Status            string    `gorm:"size:16;not null;default:active" json:"status"`
-	MaxTunnels        int       `gorm:"not null;default:10" json:"max_tunnels"`           // 0 = unlimited
-	MaxBandwidthMbps  int       `gorm:"not null;default:20" json:"max_bandwidth_mbps"`    // 0 = unlimited
-	TrafficQuotaBytes int64     `gorm:"not null;default:0" json:"traffic_quota_bytes"`    // 0 = unlimited
+	MaxTunnels        int       `gorm:"not null;default:10" json:"max_tunnels"`        // 0 = unlimited
+	MaxBandwidthMbps  int       `gorm:"not null;default:20" json:"max_bandwidth_mbps"` // 0 = unlimited
+	TrafficQuotaBytes int64     `gorm:"not null;default:0" json:"traffic_quota_bytes"` // 0 = unlimited
 	TrafficUsedBytes  int64     `gorm:"not null;default:0" json:"traffic_used_bytes"`
 	CreatedAt         time.Time `json:"created_at"`
 	UpdatedAt         time.Time `json:"updated_at"`
@@ -160,7 +161,7 @@ type Tunnel struct {
 	LocalPort          int       `gorm:"not null" json:"local_port"`
 	RemotePort         int       `gorm:"index;not null;default:0" json:"remote_port"`
 	SubDomain          string    `gorm:"size:64;index" json:"subdomain"`
-	SecretKey          string    `gorm:"size:128" json:"-"` // reserved for future STCP/XTCP
+	SecretKey          string    `gorm:"size:128" json:"-"`                              // reserved for future STCP/XTCP
 	BandwidthLimitMbps int       `gorm:"not null;default:0" json:"bandwidth_limit_mbps"` // 0 = inherit user limit
 	Enabled            bool      `gorm:"not null;default:true" json:"enabled"`
 	RunStatus          string    `gorm:"size:16;not null;default:stopped" json:"run_status"`
@@ -217,8 +218,8 @@ type Certificate struct {
 	ID            uint       `gorm:"primaryKey" json:"id"`
 	NodeID        uint       `gorm:"uniqueIndex;not null" json:"node_id"`
 	ProviderID    *uint      `gorm:"index" json:"provider_id"`
-	Domain        string     `gorm:"size:255;not null" json:"domain"`               // e.g. *.node1.example.com
-	Source        string     `gorm:"size:16;not null;default:acme" json:"source"`   // acme | manual
+	Domain        string     `gorm:"size:255;not null" json:"domain"`             // e.g. *.node1.example.com
+	Source        string     `gorm:"size:16;not null;default:acme" json:"source"` // acme | manual
 	CertPEM       string     `gorm:"type:text" json:"-"`
 	KeyPEMEnc     string     `gorm:"type:text" json:"-"`
 	AccountKeyEnc string     `gorm:"type:text" json:"-"`

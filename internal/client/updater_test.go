@@ -133,3 +133,95 @@ func TestCheckAndDownloadVerifiedClientAsset(t *testing.T) {
 		t.Fatalf("downloaded file mismatch: err=%v content=%q", err, string(gotBytes))
 	}
 }
+
+func TestCheckUpdateHonorsReleaseManifest(t *testing.T) {
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/mohen-ink/MoFRP/releases/latest" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name":     "v9.9.9",
+				"body":         "notes",
+				"published_at": "2026-12-09T00:00:00Z",
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer apiSrv.Close()
+
+	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/mohen-ink/MoFRP/releases/download/v9.9.9/components.json" {
+			_, _ = w.Write([]byte(`{"version":"v9.9.9","components":{"master":true,"node":true,"client":true,"desktop":false}}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer webSrv.Close()
+
+	oldAPI, oldWeb := githubAPIBaseURL, githubWebBaseURL
+	githubAPIBaseURL = apiSrv.URL
+	githubWebBaseURL = webSrv.URL
+	defer func() {
+		githubAPIBaseURL = oldAPI
+		githubWebBaseURL = oldWeb
+	}()
+
+	sessionPath := filepath.Join(t.TempDir(), "session.json")
+	useMirror := false
+
+	desktop, err := CheckGitHubUpdate(context.Background(), sessionPath, UpdateOptions{
+		UseGitHubMirror: &useMirror,
+		Mode:            "desktop",
+	})
+	if err != nil {
+		t.Fatalf("desktop check: %v", err)
+	}
+	if desktop.Component != "desktop" || desktop.ComponentChanged || desktop.HasUpdate {
+		t.Fatalf("desktop must not be prompted when components.desktop=false: %+v", desktop)
+	}
+
+	cli, err := CheckGitHubUpdate(context.Background(), sessionPath, UpdateOptions{
+		UseGitHubMirror: &useMirror,
+		Mode:            "cli",
+	})
+	if err != nil {
+		t.Fatalf("cli check: %v", err)
+	}
+	if cli.Component != "client" || !cli.ComponentChanged || !cli.HasUpdate {
+		t.Fatalf("cli must still update when components.client=true: %+v", cli)
+	}
+}
+
+func TestCheckUpdateWithoutManifestFallsBackToVersion(t *testing.T) {
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/mohen-ink/MoFRP/releases/latest" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": "v9.9.9"})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer apiSrv.Close()
+
+	webSrv := httptest.NewServer(http.NotFoundHandler())
+	defer webSrv.Close()
+
+	oldAPI, oldWeb := githubAPIBaseURL, githubWebBaseURL
+	githubAPIBaseURL = apiSrv.URL
+	githubWebBaseURL = webSrv.URL
+	defer func() {
+		githubAPIBaseURL = oldAPI
+		githubWebBaseURL = oldWeb
+	}()
+
+	sessionPath := filepath.Join(t.TempDir(), "session.json")
+	useMirror := false
+	chk, err := CheckGitHubUpdate(context.Background(), sessionPath, UpdateOptions{
+		UseGitHubMirror: &useMirror,
+		Mode:            "desktop",
+	})
+	if err != nil {
+		t.Fatalf("check: %v", err)
+	}
+	if !chk.ComponentChanged || !chk.HasUpdate {
+		t.Fatalf("missing manifest must keep version-only update behaviour: %+v", chk)
+	}
+}
