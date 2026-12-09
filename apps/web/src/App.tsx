@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   LayoutDashboard,
   ArrowLeftRight,
@@ -12,7 +12,11 @@ import {
   Sun,
   KeyRound,
   Pencil,
+  ChevronDown,
+  ChevronRight,
+  User as UserIcon,
 } from 'lucide-react';
+import type { Tunnel, User } from '@mofrp/shared';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { LoginPage } from './pages/LoginPage';
 import { DashboardPage } from './pages/DashboardPage';
@@ -27,8 +31,12 @@ import { Button, Input, Modal } from './components/ui';
 type NavKey = 'dashboard' | 'tunnels' | 'nodes' | 'clients' | 'certs' | 'users' | 'settings';
 
 function Shell() {
-  const { api, user, loading, dark, toggleDark, setSession, logout } = useAuth();
+  const { api, user, loading, dark, toggleDark, setSession, logout, wsTick } = useAuth();
   const [nav, setNav] = useState<NavKey>('dashboard');
+  const [selectedTunnelUserId, setSelectedTunnelUserId] = useState<number | null>(null);
+  const [tunnelsMenuOpen, setTunnelsMenuOpen] = useState(true);
+  const [allUsers, setAllUsers] = useState<User[]>([]);
+  const [allTunnels, setAllTunnels] = useState<Tunnel[]>([]);
   const [pwdOpen, setPwdOpen] = useState(false);
   const [oldPwd, setOldPwd] = useState('');
   const [newPwd, setNewPwd] = useState('');
@@ -37,6 +45,49 @@ function Shell() {
   const [newUsername, setNewUsername] = useState('');
   const [profileErr, setProfileErr] = useState('');
   const [savingProfile, setSavingProfile] = useState(false);
+
+  const isAdmin = user?.role === 'admin';
+
+  const loadSidebarTunnelGroups = useCallback(async () => {
+    if (!user || !isAdmin) return;
+    try {
+      const [uRes, tRes] = await Promise.all([api.listUsers(), api.listTunnels()]);
+      setAllUsers(uRes.users || []);
+      setAllTunnels(tRes.tunnels || []);
+    } catch {
+      // ignore transient errors
+    }
+  }, [api, user, isAdmin]);
+
+  useEffect(() => {
+    loadSidebarTunnelGroups();
+  }, [loadSidebarTunnelGroups, wsTick]);
+
+  const userTunnelGroups = useMemo(() => {
+    if (!isAdmin) return [];
+    const counts = new Map<number, number>();
+    for (const t of allTunnels) {
+      counts.set(t.user_id, (counts.get(t.user_id) || 0) + 1);
+    }
+    const list = allUsers.map((u) => ({
+      id: u.id,
+      username: u.username,
+      isSelf: u.id === user?.id,
+      count: counts.get(u.id) || 0,
+    }));
+    // Include any orphan user_id present in tunnels just in case
+    for (const t of allTunnels) {
+      if (!list.some((item) => item.id === t.user_id)) {
+        list.push({
+          id: t.user_id,
+          username: t.user?.username || `用户 #${t.user_id}`,
+          isSelf: t.user_id === user?.id,
+          count: counts.get(t.user_id) || 0,
+        });
+      }
+    }
+    return list;
+  }, [allUsers, allTunnels, isAdmin, user?.id]);
 
   if (loading) {
     return (
@@ -47,7 +98,6 @@ function Shell() {
   }
   if (!user) return <LoginPage />;
 
-  const isAdmin = user.role === 'admin';
   const items: { key: NavKey; label: string; icon: React.ReactNode; adminOnly?: boolean }[] = [
     { key: 'dashboard', label: '概览', icon: <LayoutDashboard className="w-4 h-4" /> },
     { key: 'tunnels', label: '隧道', icon: <ArrowLeftRight className="w-4 h-4" /> },
@@ -90,6 +140,7 @@ function Shell() {
       const res = await api.updateProfile(trimmed);
       setSession(res.token, res.user);
       setProfileOpen(false);
+      loadSidebarTunnelGroups();
     } catch (e: any) {
       setProfileErr(e?.message || '修改失败');
     } finally {
@@ -101,8 +152,8 @@ function Shell() {
     <div className="h-screen overflow-hidden flex bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Minimalist Neutral Sidebar */}
       <aside className="w-[224px] shrink-0 h-full border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] flex flex-col justify-between p-3.5">
-        <div className="space-y-6">
-          <div className="flex items-center gap-2.5 px-2 pt-1">
+        <div className="flex flex-col min-h-0 flex-1 space-y-6">
+          <div className="flex items-center gap-2.5 px-2 pt-1 shrink-0">
             <div className="w-7 h-7 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] flex items-center justify-center font-mono-num text-xs font-semibold">
               MF
             </div>
@@ -114,10 +165,106 @@ function Shell() {
             </div>
           </div>
 
-          <nav className="space-y-0.5">
+          <nav className="space-y-0.5 overflow-y-auto flex-1 min-h-0 pr-0.5">
             {items
               .filter((i) => !i.adminOnly || isAdmin)
               .map((i) => {
+                if (i.key === 'tunnels' && isAdmin) {
+                  const isAllActive = nav === 'tunnels' && selectedTunnelUserId === null;
+                  return (
+                    <div key={i.key} className="space-y-0.5">
+                      <div className="flex items-center gap-0.5">
+                        <button
+                          onClick={() => {
+                            setNav('tunnels');
+                            setSelectedTunnelUserId(null);
+                            setTunnelsMenuOpen(true);
+                          }}
+                          className={`flex-1 flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-[13px] transition-colors cursor-pointer ${
+                            isAllActive
+                              ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)] font-medium'
+                              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]/60'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2.5">
+                            {i.icon}
+                            <span>{i.label}</span>
+                          </span>
+                          <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
+                            {allTunnels.length}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setTunnelsMenuOpen((v) => !v)}
+                          title={tunnelsMenuOpen ? '收起用户分组' : '展开用户分组'}
+                          className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]/60 cursor-pointer"
+                        >
+                          {tunnelsMenuOpen ? (
+                            <ChevronDown className="w-3.5 h-3.5" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
+
+                      {tunnelsMenuOpen && (
+                        <div className="ml-3 pl-2.5 border-l border-[var(--border-subtle)] space-y-0.5 py-0.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setNav('tunnels');
+                              setSelectedTunnelUserId(null);
+                            }}
+                            className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-xs transition-colors cursor-pointer ${
+                              isAllActive
+                                ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)] font-medium'
+                                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]/60'
+                            }`}
+                          >
+                            <span className="truncate">全部用户</span>
+                            <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
+                              {allTunnels.length}
+                            </span>
+                          </button>
+
+                          {userTunnelGroups.map((g) => {
+                            const active = nav === 'tunnels' && selectedTunnelUserId === g.id;
+                            return (
+                              <button
+                                key={g.id}
+                                type="button"
+                                onClick={() => {
+                                  setNav('tunnels');
+                                  setSelectedTunnelUserId(g.id);
+                                }}
+                                className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-xs transition-colors cursor-pointer ${
+                                  active
+                                    ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)] font-medium'
+                                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]/60'
+                                }`}
+                              >
+                                <span className="flex items-center gap-1.5 min-w-0">
+                                  <UserIcon className="w-3 h-3 shrink-0 opacity-70" />
+                                  <span className="truncate">{g.username}</span>
+                                  {g.isSelf && (
+                                    <span className="text-[10px] text-[var(--text-muted)] shrink-0">
+                                      (我)
+                                    </span>
+                                  )}
+                                </span>
+                                <span className="font-mono-num text-[10px] text-[var(--text-muted)] shrink-0">
+                                  {g.count}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                }
+
                 const active = nav === i.key;
                 return (
                   <button
@@ -137,7 +284,7 @@ function Shell() {
           </nav>
         </div>
 
-        <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2">
+        <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2 shrink-0">
           <div className="flex items-center justify-between px-1 gap-1">
             <button
               type="button"
@@ -172,7 +319,14 @@ function Shell() {
       <main className="flex-1 min-w-0 overflow-y-auto">
         <div className="max-w-6xl mx-auto px-6 py-7">
           {nav === 'dashboard' && <DashboardPage />}
-          {nav === 'tunnels' && <TunnelsPage />}
+          {nav === 'tunnels' && (
+            <TunnelsPage
+              selectedUserId={isAdmin ? selectedTunnelUserId : null}
+              users={allUsers}
+              onSelectUser={isAdmin ? setSelectedTunnelUserId : undefined}
+              onTunnelsChanged={loadSidebarTunnelGroups}
+            />
+          )}
           {nav === 'nodes' && <NodesPage />}
           {nav === 'clients' && <ClientsPage />}
           {nav === 'certs' && isAdmin && <CertificatesPage />}

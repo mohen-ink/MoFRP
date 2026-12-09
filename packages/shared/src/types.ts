@@ -67,6 +67,7 @@ export interface Client {
   last_ip: string;
   last_seen_at?: string;
   created_at: string;
+  user?: User;
 }
 
 export type TunnelProtocol = 'tcp' | 'udp' | 'http' | 'https';

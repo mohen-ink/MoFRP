@@ -8,6 +8,7 @@ import {
   type TunnelCheckResult,
   type TunnelPayload,
   type TunnelProtocol,
+  type User,
 } from '@mofrp/shared';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -23,7 +24,19 @@ import {
   Switch,
 } from '../components/ui';
 
-export function TunnelsPage() {
+interface TunnelsPageProps {
+  selectedUserId?: number | null;
+  users?: User[];
+  onSelectUser?: (userId: number | null) => void;
+  onTunnelsChanged?: () => void;
+}
+
+export function TunnelsPage({
+  selectedUserId = null,
+  users = [],
+  onSelectUser,
+  onTunnelsChanged,
+}: TunnelsPageProps) {
   const { api, user, wsTick } = useAuth();
   const isAdmin = user?.role === 'admin';
   const [tunnels, setTunnels] = useState<Tunnel[]>([]);
@@ -50,7 +63,7 @@ export function TunnelsPage() {
   const load = useCallback(async () => {
     try {
       const [tRes, nRes] = await Promise.all([
-        api.listTunnels(),
+        api.listTunnels(isAdmin && selectedUserId ? { user_id: selectedUserId } : undefined),
         api.listNodes(),
       ]);
       setTunnels(tRes.tunnels || []);
@@ -58,7 +71,7 @@ export function TunnelsPage() {
     } catch {
       // ignore transient errors
     }
-  }, [api]);
+  }, [api, isAdmin, selectedUserId]);
 
   useEffect(() => {
     load();
@@ -69,6 +82,7 @@ export function TunnelsPage() {
     setErr('');
     setCheckRes(null);
     setForm({
+      user_id: isAdmin && selectedUserId ? selectedUserId : user?.id,
       node_id: nodes[0]?.id || 0,
       name: '',
       protocol: 'tcp',
@@ -157,6 +171,7 @@ export function TunnelsPage() {
       }
       setModalOpen(false);
       await load();
+      onTunnelsChanged?.();
     } catch (e: any) {
       setErr(e?.message || '保存失败');
     } finally {
@@ -168,6 +183,7 @@ export function TunnelsPage() {
     try {
       await api.toggleTunnel(t.id);
       await load();
+      onTunnelsChanged?.();
     } catch (e: any) {
       alert(e?.message || '切换失败');
     }
@@ -177,18 +193,37 @@ export function TunnelsPage() {
     if (!confirm(`确定删除隧道「${t.name}」吗？`)) return;
     await api.deleteTunnel(t.id);
     await load();
+    onTunnelsChanged?.();
   };
 
   const selectedNode = nodes.find((n) => n.id === Number(form.node_id));
   const isWebProto = form.protocol === 'http' || form.protocol === 'https';
+  const selectedUser = isAdmin && selectedUserId ? users.find((u) => u.id === selectedUserId) : null;
 
   return (
     <div className="space-y-5">
       <div className="flex items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-semibold tracking-tight">隧道管理</h2>
+          <div className="flex items-center gap-2">
+            <h2 className="text-lg font-semibold tracking-tight">
+              {selectedUser ? `隧道管理 · ${selectedUser.username}` : '隧道管理'}
+            </h2>
+            {isAdmin && selectedUserId && onSelectUser && (
+              <button
+                type="button"
+                onClick={() => onSelectUser(null)}
+                className="px-2 py-0.5 rounded-md text-[11px] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-[var(--border-subtle)] cursor-pointer"
+              >
+                查看全部用户
+              </button>
+            )}
+          </div>
           <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-            隧道归属当前账号，变更实时推送至该账号下所有在线客户端内存热更新
+            {selectedUser
+              ? `当前仅展示成员 ${selectedUser.username} 的隧道配置，变更实时推送至其在线客户端`
+              : isAdmin
+              ? '展示全部成员的隧道配置，可在左侧边栏按用户分组快速切换查看'
+              : '隧道归属当前账号，变更实时推送至该账号下所有在线客户端内存热更新'}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -254,9 +289,14 @@ export function TunnelsPage() {
                       <td className="py-3 px-4">
                         <div className="text-[var(--text-primary)]">{t.node?.name || `#${t.node_id}`}</div>
                         {isAdmin && (
-                          <div className="text-[11px] text-[var(--text-muted)]">
+                          <button
+                            type="button"
+                            onClick={() => onSelectUser?.(t.user_id)}
+                            className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:underline cursor-pointer"
+                            title="点击仅查看该用户的隧道"
+                          >
                             {t.user?.username || `用户 #${t.user_id}`}
-                          </div>
+                          </button>
                         )}
                       </td>
                       <td className="py-3 px-4 font-mono-num text-xs text-[var(--text-secondary)]">
@@ -307,6 +347,20 @@ export function TunnelsPage() {
         onClose={() => setModalOpen(false)}
       >
         <form onSubmit={handleSave} className="space-y-4">
+          {isAdmin && !editing && users.length > 0 && (
+            <Select
+              label="归属用户"
+              value={form.user_id || user?.id || 0}
+              onChange={(e) => setForm({ ...form, user_id: Number(e.target.value) })}
+            >
+              {users.map((u) => (
+                <option key={u.id} value={u.id}>
+                  {u.username}
+                  {u.id === user?.id ? ' (当前账号)' : ''}
+                </option>
+              ))}
+            </Select>
+          )}
           <div className="grid grid-cols-2 gap-3">
             <Input
               label="隧道名称"
