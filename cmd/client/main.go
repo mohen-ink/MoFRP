@@ -34,6 +34,10 @@ func main() {
 		cmdStatus(os.Args[2:])
 	case "logout":
 		cmdLogout(os.Args[2:])
+	case "update":
+		cmdUpdate(os.Args[2:])
+	case "version":
+		fmt.Printf("mofrp-client %s\n", client.ClientVersion)
 	case "sidecar":
 		cmdSidecar(os.Args[2:])
 	default:
@@ -41,7 +45,7 @@ func main() {
 			runHeadless(os.Args[1:])
 			return
 		}
-		fmt.Println("Usage: mofrp-client <login|run|status|logout|sidecar> [flags]")
+		fmt.Println("Usage: mofrp-client <login|run|status|logout|update|version|sidecar> [flags]")
 		os.Exit(1)
 	}
 }
@@ -149,6 +153,75 @@ func cmdLogout(args []string) {
 		log.Fatalf("logout failed: %v", err)
 	}
 	fmt.Println("Logged out.")
+}
+
+func cmdUpdate(args []string) {
+	fs := flag.NewFlagSet("update", flag.ExitOnError)
+	checkOnly := fs.Bool("check", false, "Only check latest GitHub release without installing")
+	tag := fs.String("tag", "", "Target release tag (default: latest)")
+	repo := fs.String("repo", "", "Override GitHub repository (owner/repo)")
+	mirror := fs.String("mirror", "", "GitHub mirror prefix URL")
+	direct := fs.Bool("direct", false, "Disable GitHub mirror and connect directly")
+	proxy := fs.String("proxy", "", "Optional HTTP/HTTPS/SOCKS5 proxy URL")
+	sessionPath := fs.String("session", client.DefaultSessionPath(), "Session storage path")
+	_ = fs.Parse(args)
+
+	opts := client.UpdateOptions{
+		Tag:          strings.TrimSpace(*tag),
+		GitHubRepo:   strings.TrimSpace(*repo),
+		GitHubMirror: strings.TrimSpace(*mirror),
+		Mode:         "cli",
+	}
+	if *direct {
+		f := false
+		opts.UseGitHubMirror = &f
+	} else if strings.TrimSpace(*mirror) != "" {
+		t := true
+		opts.UseGitHubMirror = &t
+	}
+	if strings.TrimSpace(*proxy) != "" {
+		p := strings.TrimSpace(*proxy)
+		opts.ProxyURL = &p
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+
+	chk, err := client.CheckGitHubUpdate(ctx, *sessionPath, opts)
+	if err != nil {
+		log.Fatalf("[client] check update failed: %v", err)
+	}
+	fmt.Printf("Current version: %s\nLatest version:  %s\nRelease URL:     %s\n",
+		chk.CurrentVersion, chk.LatestVersion, chk.ReleaseURL)
+
+	if *checkOnly {
+		if chk.HasUpdate {
+			fmt.Println("New version available. Run `mofrp-client update` to upgrade.")
+		} else {
+			fmt.Println("Already up to date.")
+		}
+		return
+	}
+
+	if opts.Tag == "" && !chk.HasUpdate {
+		fmt.Println("Already up to date.")
+		return
+	}
+	if opts.Tag == "" {
+		opts.Tag = chk.LatestVersion
+	}
+
+	lastStage := ""
+	res, err := client.SelfUpdateCLI(ctx, *sessionPath, opts, func(p client.UpdateProgress) {
+		if p.Stage != lastStage && p.Message != "" {
+			fmt.Println("[client]", p.Message)
+			lastStage = p.Stage
+		}
+	})
+	if err != nil {
+		log.Fatalf("[client] self-update failed: %v", err)
+	}
+	fmt.Printf("Updated successfully to %s (%s). Please restart mofrp-client.\n", res.Version, res.ReplacedPath)
 }
 
 // cmdSidecar runs mofrp-client as a managed Tauri v2 sidecar with an authenticated loopback IPC port.

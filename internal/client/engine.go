@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -18,13 +20,15 @@ import (
 )
 
 type EngineState struct {
-	LoggedIn   bool                          `json:"logged_in"`
-	Connected  bool                          `json:"connected"`
-	Paused     bool                          `json:"paused"`
-	LastError  string                        `json:"last_error,omitempty"`
-	Session    *Session                      `json:"session,omitempty"`
-	Tunnels    []protocol.TunnelSpec         `json:"tunnels"`
-	Statuses   []protocol.TunnelRuntimeStatus `json:"statuses"`
+	Version   string                         `json:"version"`
+	LoggedIn  bool                           `json:"logged_in"`
+	Connected bool                           `json:"connected"`
+	Paused    bool                           `json:"paused"`
+	LastError string                         `json:"last_error,omitempty"`
+	Session   *Session                       `json:"session,omitempty"`
+	Tunnels   []protocol.TunnelSpec          `json:"tunnels"`
+	Statuses  []protocol.TunnelRuntimeStatus `json:"statuses"`
+	Update    UpdateProgress                 `json:"update"`
 }
 
 // Engine manages the persistent Master WS control channel, heartbeat interlock,
@@ -50,6 +54,9 @@ type Engine struct {
 
 	statusSubsMu sync.Mutex
 	statusSubs   map[chan EngineState]struct{}
+
+	updateMu   sync.Mutex
+	updateProg UpdateProgress
 }
 
 func NewEngine(sessionPath string) *Engine {
@@ -62,6 +69,7 @@ func NewEngine(sessionPath string) *Engine {
 		Logs:        logs,
 		pending:     make(map[string]chan protocol.RPCReply),
 		statusSubs:  make(map[chan EngineState]struct{}),
+		updateProg:  UpdateProgress{Stage: "idle"},
 	}
 	e.Pool = NewTunnelPool(e.requestConnectToken, logs)
 	if s, err := LoadSession(sessionPath); err == nil {
@@ -187,7 +195,12 @@ func (e *Engine) State() EngineState {
 		cp.DeviceSessionToken = ""
 		sessCopy = &cp
 	}
+	e.updateMu.Lock()
+	upd := e.updateProg
+	e.updateMu.Unlock()
+
 	st := EngineState{
+		Version:   ClientVersion,
 		LoggedIn:  e.session != nil,
 		Connected: e.connected,
 		Paused:    e.Pool.IsPaused(),
@@ -195,9 +208,77 @@ func (e *Engine) State() EngineState {
 		Session:   sessCopy,
 		Tunnels:   e.Pool.SnapshotTunnels(),
 		Statuses:  e.Pool.SnapshotStatuses(),
+		Update:    upd,
 	}
 	e.mu.RUnlock()
 	return st
+}
+
+func (e *Engine) GetUpdateConfig() UpdateConfig {
+	return LoadUpdateConfig(e.SessionPath)
+}
+
+func (e *Engine) SaveUpdateConfig(cfg UpdateConfig) (UpdateConfig, error) {
+	return SaveUpdateConfig(e.SessionPath, cfg)
+}
+
+func (e *Engine) CheckUpdate(ctx context.Context, opts UpdateOptions) (*UpdateCheckResult, error) {
+	if strings.TrimSpace(opts.Mode) == "" {
+		opts.Mode = "desktop"
+	}
+	return CheckGitHubUpdate(ctx, e.SessionPath, opts)
+}
+
+// StartDesktopUpdate downloads and verifies the desktop installer (or platform binary) from GitHub Releases asynchronously.
+func (e *Engine) StartDesktopUpdate(opts UpdateOptions) error {
+	if strings.TrimSpace(opts.Mode) == "" {
+		opts.Mode = "desktop"
+	}
+	cfg := mergeUpdateConfig(LoadUpdateConfig(e.SessionPath), opts)
+	if _, err := ValidateUpdateProxyURL(cfg.ProxyURL); err != nil {
+		return err
+	}
+
+	e.updateMu.Lock()
+	if e.updateProg.Active {
+		e.updateMu.Unlock()
+		return errors.New("已有更新任务正在进行中")
+	}
+	e.updateProg = UpdateProgress{
+		Active:  true,
+		Stage:   "checking",
+		Version: strings.TrimSpace(opts.Tag),
+		Message: "正在准备下载更新...",
+	}
+	e.updateMu.Unlock()
+	e.notifyState()
+
+	go func() {
+		stageDir := filepath.Join(os.TempDir(), "mofrp-update")
+		e.Logs.Append("info", "Starting client update from GitHub (repo=%s mirror=%v)", cfg.GitHubRepo, cfg.UseGitHubMirror)
+		res, err := DownloadVerifiedClientAsset(context.Background(), e.SessionPath, opts, stageDir, func(p UpdateProgress) {
+			e.updateMu.Lock()
+			e.updateProg = p
+			e.updateMu.Unlock()
+			e.notifyState()
+		})
+		if err != nil {
+			e.Logs.Append("error", "Client update failed: %v", err)
+			e.updateMu.Lock()
+			e.updateProg = UpdateProgress{
+				Active:  false,
+				Stage:   "error",
+				Version: strings.TrimSpace(opts.Tag),
+				Message: "更新失败",
+				Error:   err.Error(),
+			}
+			e.updateMu.Unlock()
+			e.notifyState()
+			return
+		}
+		e.Logs.Append("info", "Client update %s verified ready: %s", res.Version, res.InstallerPath)
+	}()
+	return nil
 }
 
 func (e *Engine) SubscribeState() chan EngineState {
@@ -235,9 +316,10 @@ func (e *Engine) runLoop(ctx context.Context) {
 	// Heartbeat & status reporter loop
 	go func() {
 		ticker := time.NewTicker(15 * time.Second)
-		statusTicker := time.NewTicker(4 * time.Second)
+		statusTicker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
 		defer statusTicker.Stop()
+		lastStatus := make(map[uint]string)
 		for {
 			select {
 			case <-ctx.Done():
@@ -246,6 +328,18 @@ func (e *Engine) runLoop(ctx context.Context) {
 				_ = e.sendEvent(protocol.TypeClientHeartbeat, map[string]any{"ts": time.Now().Unix()})
 			case <-statusTicker.C:
 				statuses := e.Pool.SnapshotStatuses()
+				for _, st := range statuses {
+					sig := st.Status + "|" + st.Error
+					if prev, ok := lastStatus[st.TunnelID]; !ok || prev != sig {
+						lastStatus[st.TunnelID] = sig
+						switch st.Status {
+						case "running":
+							e.Logs.Append("info", "Tunnel %s is running", st.ProxyName)
+						case "error":
+							e.Logs.Append("error", "Tunnel %s error: %s", st.ProxyName, st.Error)
+						}
+					}
+				}
 				if len(statuses) > 0 {
 					_ = e.sendEvent(protocol.TypeTunnelStatusReport, protocol.TunnelStatusReportPayload{
 						Statuses: statuses,

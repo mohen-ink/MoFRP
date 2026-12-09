@@ -45,6 +45,9 @@ func StartIPCServer(engine *Engine, port int, secret string) (*IPCServer, error)
 	mux.HandleFunc("/ipc/pause", s.auth(s.handlePause))
 	mux.HandleFunc("/ipc/resume", s.auth(s.handleResume))
 	mux.HandleFunc("/ipc/logs", s.auth(s.handleLogs))
+	mux.HandleFunc("/ipc/update/config", s.auth(s.handleUpdateConfig))
+	mux.HandleFunc("/ipc/update/check", s.auth(s.handleUpdateCheck))
+	mux.HandleFunc("/ipc/update/apply", s.auth(s.handleUpdateApply))
 	mux.HandleFunc("/ipc/ws", s.auth(s.handleWS))
 
 	s.srv = &http.Server{
@@ -143,6 +146,67 @@ func (s *IPCServer) handleResume(w http.ResponseWriter, r *http.Request) {
 
 func (s *IPCServer) handleLogs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"logs": s.engine.Logs.Snapshot()})
+}
+
+func (s *IPCServer) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		writeJSON(w, http.StatusOK, s.engine.GetUpdateConfig())
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var cfg UpdateConfig
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	saved, err := s.engine.SaveUpdateConfig(cfg)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, saved)
+}
+
+func (s *IPCServer) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost && r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var opts UpdateOptions
+	if r.Method == http.MethodPost && r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&opts)
+	}
+	if strings.TrimSpace(opts.Mode) == "" {
+		opts.Mode = "desktop"
+	}
+	res, err := s.engine.CheckUpdate(r.Context(), opts)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *IPCServer) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var opts UpdateOptions
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&opts)
+	}
+	if strings.TrimSpace(opts.Mode) == "" {
+		opts.Mode = "desktop"
+	}
+	if err := s.engine.StartDesktopUpdate(opts); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.engine.State())
 }
 
 func (s *IPCServer) handleWS(w http.ResponseWriter, r *http.Request) {

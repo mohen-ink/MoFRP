@@ -104,7 +104,7 @@ func TestEndToEndMasterNodeClient(t *testing.T) {
 	localPort := localBackend.Listener.Addr().(*net.TCPAddr).Port
 
 	// 5. Create account-scoped TCP tunnel BEFORE any client logs in (no ClientID required!)
-	_, err = svc.CreateTunnel(&admin, service.TunnelInput{
+	tcpTunnel, err := svc.CreateTunnel(&admin, service.TunnelInput{
 		NodeID:     nd.ID,
 		Name:       "e2e-tcp",
 		Protocol:   "tcp",
@@ -155,8 +155,27 @@ func TestEndToEndMasterNodeClient(t *testing.T) {
 		t.Fatalf("TCP tunnel forwarding did not become ready on port %d; logs: %+v", remotePort, eng.Logs.Snapshot())
 	}
 
+	// Verify client SnapshotStatuses reports "running" (not stuck in "connecting")
+	var tcpStatusRunning bool
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, st := range eng.Pool.SnapshotStatuses() {
+			if st.TunnelID == tcpTunnel.ID && st.Status == "running" {
+				tcpStatusRunning = true
+				break
+			}
+		}
+		if tcpStatusRunning {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if !tcpStatusRunning {
+		t.Fatalf("expected TCP tunnel status to be running, got: %+v", eng.Pool.SnapshotStatuses())
+	}
+
 	// 7. Hot-add account-scoped HTTP wildcard subdomain tunnel on Master -> verify UpdateAllConfigurer in-memory hot reload!
-	_, err = svc.CreateTunnel(&admin, service.TunnelInput{
+	httpTunnel, err := svc.CreateTunnel(&admin, service.TunnelInput{
 		NodeID:    nd.ID,
 		Name:      "e2e-http",
 		Protocol:  "http",
@@ -186,5 +205,59 @@ func TestEndToEndMasterNodeClient(t *testing.T) {
 	}
 	if !httpOK {
 		t.Fatalf("HTTP wildcard subdomain hot-reload tunnel did not respond; logs: %+v", eng.Logs.Snapshot())
+	}
+
+	// Verify both tunnels report "running" in SnapshotStatuses
+	runningByID := make(map[uint]string)
+	for _, st := range eng.Pool.SnapshotStatuses() {
+		runningByID[st.TunnelID] = st.Status
+	}
+	if runningByID[tcpTunnel.ID] != "running" || runningByID[httpTunnel.ID] != "running" {
+		t.Fatalf("expected both tunnels running, got: %+v", runningByID)
+	}
+
+	// 8. Restart node agent -> verify client refreshes one-time connect token on frp reconnect
+	// and recovers TCP forwarding + "running" status automatically.
+	nodeCancel()
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && h.IsNodeOnline(nd.ID) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	time.Sleep(400 * time.Millisecond)
+
+	nodeAgent2, err := node.NewAgent(masterHTTP.URL, nd.ID, nodeSecret)
+	if err != nil {
+		t.Fatalf("NewAgent restart: %v", err)
+	}
+	nodeCtx2, nodeCancel2 := context.WithCancel(context.Background())
+	defer nodeCancel2()
+	go func() {
+		_ = nodeAgent2.Run(nodeCtx2)
+	}()
+
+	var reconnectedOK bool
+	deadline = time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := httpClient.Get(fmt.Sprintf("http://127.0.0.1:%d/", remotePort))
+		if err == nil {
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if strings.HasPrefix(string(b), "MOFRP_E2E_OK:") {
+				for _, st := range eng.Pool.SnapshotStatuses() {
+					if st.TunnelID == tcpTunnel.ID && st.Status == "running" {
+						reconnectedOK = true
+						break
+					}
+				}
+				if reconnectedOK {
+					break
+				}
+			}
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	if !reconnectedOK {
+		t.Fatalf("client failed to reconnect with fresh token after node restart; statuses=%+v logs=%+v",
+			eng.Pool.SnapshotStatuses(), eng.Logs.Snapshot())
 	}
 }

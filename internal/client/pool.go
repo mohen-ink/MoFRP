@@ -3,7 +3,9 @@ package client
 import (
 	"context"
 	"fmt"
+	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	frpclient "github.com/fatedier/frp/client"
@@ -164,11 +166,13 @@ func (p *TunnelPool) SnapshotStatuses() []protocol.TunnelRuntimeStatus {
 		}
 		rt.mu.Lock()
 		if rt.svr != nil {
-			fullName := spec.ProxyName
-			if rt.userKey != "" {
-				fullName = rt.userKey + "." + spec.ProxyName
+			// frp v0.72+ indexes proxies in client/proxy.Manager by base config Name (spec.ProxyName),
+			// stripping "<user>." before updating status. Fall back to prefixed name for safety.
+			ps, found := rt.svr.StatusExporter().GetProxyStatus(spec.ProxyName)
+			if (!found || ps == nil) && rt.userKey != "" {
+				ps, found = rt.svr.StatusExporter().GetProxyStatus(rt.userKey + "." + spec.ProxyName)
 			}
-			if ps, found := rt.svr.StatusExporter().GetProxyStatus(fullName); found && ps != nil {
+			if found && ps != nil {
 				switch ps.Phase {
 				case "running":
 					st.Status = "running"
@@ -179,8 +183,14 @@ func (p *TunnelPool) SnapshotStatuses() []protocol.TunnelRuntimeStatus {
 					st.Status = "connecting"
 					if ps.Err != "" {
 						st.Error = ps.Err
+					} else if rt.lastErr != "" {
+						st.Status = "error"
+						st.Error = rt.lastErr
 					}
 				}
+			} else if rt.lastErr != "" {
+				st.Status = "error"
+				st.Error = rt.lastErr
 			} else {
 				st.Status = "connecting"
 			}
@@ -263,9 +273,38 @@ func (p *TunnelPool) runNodeLoop(ctx context.Context, rt *nodeRuntime) {
 		}
 		agg := source.NewAggregator(cfgSrc)
 
+		var dialCount atomic.Int64
+		connectorCreator := func(dialCtx context.Context, cfg *v1.ClientCommonConfig) frpclient.Connector {
+			if dialCount.Add(1) > 1 {
+				freshTok, err := p.fetchToken(rt.nodeID)
+				if err != nil {
+					rt.setErr(err.Error())
+					p.logs.Append("warn", "Node#%d reconnect token refresh failed: %v", rt.nodeID, err)
+					return errConnector{err: err}
+				}
+				cfg.ServerAddr = freshTok.NodeHost
+				cfg.ServerPort = freshTok.NodeBindPort
+				cfg.User = freshTok.UserKey
+				cfg.Metadatas = map[string]string{
+					"conn_token": freshTok.ConnToken,
+				}
+				rt.mu.Lock()
+				rt.userKey = freshTok.UserKey
+				rt.lastErr = ""
+				rt.mu.Unlock()
+				p.logs.Append("info", "Node#%d refreshed one-time connect token for reconnect", rt.nodeID)
+			}
+			return &trackingConnector{
+				inner: frpclient.NewConnector(dialCtx, cfg),
+				rt:    rt,
+				logs:  p.logs,
+			}
+		}
+
 		svr, err := frpclient.NewService(frpclient.ServiceOptions{
 			Common:                 commonCfg,
 			ConfigSourceAggregator: agg,
+			ConnectorCreator:       connectorCreator,
 		})
 		if err != nil {
 			rt.setErr(err.Error())
@@ -284,11 +323,14 @@ func (p *TunnelPool) runNodeLoop(ctx context.Context, rt *nodeRuntime) {
 		rt.lastErr = ""
 		rt.mu.Unlock()
 
-		p.logs.Append("info", "Connected in-memory frp/client to node#%d (%s:%d) with %d tunnel(s)",
+		p.logs.Append("info", "Starting in-memory frp/client to node#%d (%s:%d) with %d tunnel(s)",
 			rt.nodeID, tok.NodeHost, tok.NodeBindPort, len(proxyCfgs))
-		backoff = time.Second
+		startedAt := time.Now()
 
 		runErr := svr.Run(ctx)
+		if time.Since(startedAt) > 10*time.Second {
+			backoff = time.Second
+		}
 
 		rt.mu.Lock()
 		if rt.svr == svr {
@@ -410,3 +452,30 @@ func buildProxyConfigurers(tunnels []protocol.TunnelSpec) ([]v1.ProxyConfigurer,
 	}
 	return out, nil
 }
+
+type errConnector struct {
+	err error
+}
+
+func (c errConnector) Open() error                { return c.err }
+func (c errConnector) Connect() (net.Conn, error) { return nil, c.err }
+func (c errConnector) Close() error               { return nil }
+
+type trackingConnector struct {
+	inner frpclient.Connector
+	rt    *nodeRuntime
+	logs  *LogBuffer
+}
+
+func (c *trackingConnector) Open() error {
+	if err := c.inner.Open(); err != nil {
+		c.rt.setErr(err.Error())
+		c.logs.Append("warn", "Node#%d dial failed: %v", c.rt.nodeID, err)
+		return err
+	}
+	c.rt.setErr("")
+	return nil
+}
+
+func (c *trackingConnector) Connect() (net.Conn, error) { return c.inner.Connect() }
+func (c *trackingConnector) Close() error               { return c.inner.Close() }

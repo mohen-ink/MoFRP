@@ -18,6 +18,8 @@ import {
   ChevronUp,
   Power,
   X,
+  ArrowUpCircle,
+  Download,
 } from 'lucide-react';
 import {
   ApiClient,
@@ -31,7 +33,10 @@ import {
 } from '@mofrp/shared';
 import {
   getSidecarInfo,
+  launchInstallerAndQuit,
   SidecarIPC,
+  type ClientUpdateCheckResult,
+  type ClientUpdateConfig,
   type EngineState,
   type LogEntry,
 } from './ipc';
@@ -44,6 +49,21 @@ export default function App() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [logsOpen, setLogsOpen] = useState(false);
   const [autostart, setAutostart] = useState(false);
+
+  // Client self-update state (from GitHub Releases, with mirror & proxy support)
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateCfg, setUpdateCfg] = useState<ClientUpdateConfig>({
+    github_repo: 'mohen-ink/MoFRP',
+    use_github_mirror: true,
+    github_mirror: 'https://ghfast.top/',
+    proxy_url: '',
+  });
+  const [updateCheck, setUpdateCheck] = useState<ClientUpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [savingUpdateCfg, setSavingUpdateCfg] = useState(false);
+  const [launchingInstaller, setLaunchingInstaller] = useState(false);
+  const [updateBanner, setUpdateBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const autoLaunchInstallerRef = useRef(false);
 
   // Login form state (default to one-click launch code)
   const [loginMode, setLoginMode] = useState<'code' | 'password'>('code');
@@ -104,6 +124,23 @@ export default function App() {
   useEffect(() => {
     if (!ipc) return;
     ipc.status().then(setEngine).catch(() => {});
+    ipc
+      .getUpdateConfig()
+      .then((cfg) => {
+        setUpdateCfg(cfg);
+        return ipc.checkUpdate({
+          use_github_mirror: cfg.use_github_mirror,
+          github_mirror: cfg.github_mirror,
+          proxy_url: cfg.proxy_url,
+          github_repo: cfg.github_repo,
+        });
+      })
+      .then((res) => {
+        if (res) setUpdateCheck(res);
+      })
+      .catch(() => {
+        // silent background check failure on startup
+      });
     const unsub = ipc.connectWS((msg) => {
       if (msg.type === 'state') {
         setEngine(msg.data as EngineState);
@@ -115,6 +152,27 @@ export default function App() {
     });
     return unsub;
   }, [ipc]);
+
+  // Auto-launch verified installer once background download finishes
+  useEffect(() => {
+    const upd = engine?.update;
+    if (
+      autoLaunchInstallerRef.current &&
+      upd?.stage === 'ready' &&
+      upd.installer_path &&
+      !launchingInstaller
+    ) {
+      autoLaunchInstallerRef.current = false;
+      setLaunchingInstaller(true);
+      launchInstallerAndQuit(upd.installer_path).catch((e: any) => {
+        setLaunchingInstaller(false);
+        setUpdateBanner({
+          type: 'err',
+          text: `安装包已就绪，但自动启动失败：${e?.message || String(e)}（可手动点击运行）`,
+        });
+      });
+    }
+  }, [engine?.update, launchingInstaller]);
 
   // Listen to native Rust tray menu actions (pause / resume)
   useEffect(() => {
@@ -291,6 +349,281 @@ export default function App() {
     }
   };
 
+  const handleSaveUpdateCfg = async () => {
+    if (!ipc) return;
+    setSavingUpdateCfg(true);
+    setUpdateBanner(null);
+    try {
+      const saved = await ipc.saveUpdateConfig(updateCfg);
+      setUpdateCfg(saved);
+      setUpdateBanner({ type: 'ok', text: '客户端更新源与代理配置已保存' });
+    } catch (e: any) {
+      setUpdateBanner({ type: 'err', text: `保存配置失败：${e?.message || '未知错误'}` });
+    } finally {
+      setSavingUpdateCfg(false);
+    }
+  };
+
+  const handleCheckClientUpdate = async () => {
+    if (!ipc) return;
+    setCheckingUpdate(true);
+    setUpdateBanner(null);
+    try {
+      const res = await ipc.checkUpdate({
+        github_repo: updateCfg.github_repo,
+        use_github_mirror: updateCfg.use_github_mirror,
+        github_mirror: updateCfg.github_mirror,
+        proxy_url: updateCfg.proxy_url,
+      });
+      setUpdateCheck(res);
+      if (!res.has_update) {
+        setUpdateBanner({ type: 'ok', text: `当前已是最新版本 (${res.current_version})` });
+      }
+    } catch (e: any) {
+      setUpdateBanner({ type: 'err', text: `检查更新失败：${e?.message || '无法连接 GitHub'}` });
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleStartClientUpdate = async () => {
+    if (!ipc) return;
+    setUpdateBanner(null);
+    try {
+      const saved = await ipc.saveUpdateConfig(updateCfg);
+      setUpdateCfg(saved);
+      autoLaunchInstallerRef.current = true;
+      const st = await ipc.applyUpdate({
+        tag: updateCheck?.latest_version || '',
+        github_repo: saved.github_repo,
+        use_github_mirror: saved.use_github_mirror,
+        github_mirror: saved.github_mirror,
+        proxy_url: saved.proxy_url,
+      });
+      setEngine(st);
+    } catch (e: any) {
+      autoLaunchInstallerRef.current = false;
+      setUpdateBanner({ type: 'err', text: `启动更新失败：${e?.message || '未知错误'}` });
+    }
+  };
+
+  const handleManualLaunchInstaller = async () => {
+    const path = engine?.update?.installer_path;
+    if (!path) return;
+    setLaunchingInstaller(true);
+    setUpdateBanner(null);
+    try {
+      await launchInstallerAndQuit(path);
+    } catch (e: any) {
+      setLaunchingInstaller(false);
+      setUpdateBanner({ type: 'err', text: `启动安装程序失败：${e?.message || String(e)}` });
+    }
+  };
+
+  const renderUpdateModal = () => {
+    if (!updateModalOpen) return null;
+    const upd = engine?.update;
+    const pct =
+      upd && upd.total_bytes > 0
+        ? Math.min(100, Math.round((upd.downloaded_bytes / upd.total_bytes) * 100))
+        : 0;
+    const currentVer = engine?.version || updateCheck?.current_version || '—';
+
+    return (
+      <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/35 backdrop-blur-[2px]">
+        <div className="w-full max-w-md rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] overflow-hidden shadow-lg">
+          <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)]">
+            <div className="flex items-center gap-2">
+              <ArrowUpCircle className="w-4 h-4 text-[var(--text-secondary)]" />
+              <span className="text-xs font-semibold">客户端版本更新</span>
+              <span className="px-1.5 py-0.5 rounded font-mono-num text-[10px] bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+                {currentVer}
+              </span>
+            </div>
+            <button
+              onClick={() => setUpdateModalOpen(false)}
+              className="p-1 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="p-4 space-y-3.5 max-h-[80vh] overflow-y-auto">
+            {/* Release check result summary */}
+            <div className="p-3 rounded-lg bg-[var(--bg-subtle)]/70 border border-[var(--border-subtle)] space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[var(--text-secondary)]">
+                  GitHub 最新版本：
+                  <span className="font-mono-num font-semibold text-[var(--text-primary)] ml-1">
+                    {updateCheck?.latest_version || '未检查'}
+                  </span>
+                </span>
+                {updateCheck && (
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
+                      updateCheck.has_update
+                        ? 'bg-[var(--status-warn-bg)] text-[var(--status-warn)]'
+                        : 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]'
+                    }`}
+                  >
+                    {updateCheck.has_update ? '发现新版本' : '已是最新'}
+                  </span>
+                )}
+              </div>
+              {updateCheck?.release_notes && (
+                <pre className="mt-1.5 max-h-24 overflow-y-auto whitespace-pre-wrap text-[11px] font-sans text-[var(--text-secondary)] bg-[var(--bg-surface)] p-2 rounded border border-[var(--border-subtle)]">
+                  {updateCheck.release_notes}
+                </pre>
+              )}
+            </div>
+
+            {/* Mirror & Proxy configuration (same options as Master) */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between p-2.5 rounded-lg bg-[var(--bg-subtle)]/50 border border-[var(--border-subtle)]">
+                <div>
+                  <div className="text-xs font-medium">GitHub 加速源</div>
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    关闭则直连 GitHub（可配合下方代理使用）
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={updateCfg.use_github_mirror}
+                  onClick={() =>
+                    setUpdateCfg((c) => ({ ...c, use_github_mirror: !c.use_github_mirror }))
+                  }
+                  className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors cursor-pointer ${
+                    updateCfg.use_github_mirror ? 'bg-[var(--status-ok)]' : 'bg-[var(--border-strong)]'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                      updateCfg.use_github_mirror ? 'translate-x-4.5' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <Field label="加速源地址">
+                <input
+                  value={updateCfg.github_mirror}
+                  onChange={(e) => setUpdateCfg((c) => ({ ...c, github_mirror: e.target.value }))}
+                  placeholder="https://ghfast.top/"
+                  className="w-full h-8 px-2.5 rounded-lg text-xs font-mono-num bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)]"
+                />
+              </Field>
+
+              <Field label="更新代理地址（可选，支持 http / https / socks5）">
+                <input
+                  value={updateCfg.proxy_url}
+                  onChange={(e) => setUpdateCfg((c) => ({ ...c, proxy_url: e.target.value }))}
+                  placeholder="http://127.0.0.1:7897 或 socks5://127.0.0.1:1080"
+                  className="w-full h-8 px-2.5 rounded-lg text-xs font-mono-num bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--text-primary)]"
+                />
+              </Field>
+            </div>
+
+            {/* Live download / verify progress */}
+            {upd && (upd.active || upd.stage === 'ready' || upd.stage === 'error') && (
+              <div
+                className={`p-3 rounded-lg text-xs space-y-1.5 border ${
+                  upd.stage === 'error'
+                    ? 'bg-[var(--status-err-bg)] text-[var(--status-err)] border-[var(--status-err)]/30'
+                    : upd.stage === 'ready'
+                    ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok)] border-[var(--status-ok)]/30'
+                    : 'bg-[var(--bg-subtle)] text-[var(--text-primary)] border-[var(--border-subtle)]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate">{upd.message || upd.stage}</span>
+                  {upd.stage === 'downloading' && upd.total_bytes > 0 && (
+                    <span className="font-mono-num shrink-0 text-[11px]">{pct}%</span>
+                  )}
+                </div>
+                {upd.stage === 'downloading' && (
+                  <>
+                    <div className="h-1.5 w-full rounded-full bg-black/10 dark:bg-white/10 overflow-hidden">
+                      <div
+                        className="h-full bg-[var(--accent-primary)] transition-all"
+                        style={{ width: `${upd.total_bytes > 0 ? pct : 30}%` }}
+                      />
+                    </div>
+                    <div className="text-[11px] font-mono-num text-[var(--text-muted)]">
+                      {formatBytes(upd.downloaded_bytes)}
+                      {upd.total_bytes > 0 ? ` / ${formatBytes(upd.total_bytes)}` : ''}
+                    </div>
+                  </>
+                )}
+                {upd.error && <div className="text-[11px] break-all">{upd.error}</div>}
+                {upd.stage === 'ready' && upd.installer_path && (
+                  <div className="pt-1 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={handleManualLaunchInstaller}
+                      disabled={launchingInstaller}
+                      className="h-7 px-2.5 rounded-md text-[11px] font-medium bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)] cursor-pointer disabled:opacity-50"
+                    >
+                      {launchingInstaller ? '正在启动安装程序...' : '立即运行安装程序并退出'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {updateBanner && (
+              <div
+                className={`px-3 py-2 rounded-lg text-xs ${
+                  updateBanner.type === 'ok'
+                    ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]'
+                    : 'bg-[var(--status-err-bg)] text-[var(--status-err)]'
+                }`}
+              >
+                {updateBanner.text}
+              </div>
+            )}
+
+            {/* Footer actions */}
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)]">
+              <button
+                type="button"
+                onClick={handleSaveUpdateCfg}
+                disabled={savingUpdateCfg || Boolean(upd?.active)}
+                className="h-8 px-2.5 rounded-lg text-xs border border-[var(--border-subtle)] hover:bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-50"
+              >
+                {savingUpdateCfg ? '保存中...' : '保存配置'}
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleCheckClientUpdate}
+                  disabled={checkingUpdate || Boolean(upd?.active)}
+                  className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg text-xs border border-[var(--border-subtle)] hover:bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
+                  {checkingUpdate ? '检查中...' : '检查更新'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleStartClientUpdate}
+                  disabled={Boolean(upd?.active) || launchingInstaller}
+                  className="inline-flex items-center gap-1 h-8 px-3 rounded-lg text-xs font-medium bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)] cursor-pointer disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  {upd?.active
+                    ? '下载中...'
+                    : updateCheck?.has_update
+                    ? `更新至 ${updateCheck.latest_version}`
+                    : '拉取最新版'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   if (bootErr) {
     return (
       <div className="h-screen flex items-center justify-center p-6 bg-[var(--bg-canvas)]">
@@ -314,13 +647,29 @@ export default function App() {
   if (!engine.logged_in || !engine.session) {
     return (
       <div className="h-screen flex flex-col items-center justify-center p-6 bg-[var(--bg-canvas)] relative">
-        <button
-          onClick={() => setDark((d) => !d)}
-          className="fixed top-4 right-4 p-2 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
-          title="切换主题"
-        >
-          {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-        </button>
+        <div className="fixed top-4 right-4 flex items-center gap-1.5">
+          <button
+            onClick={() => {
+              setUpdateBanner(null);
+              setUpdateModalOpen(true);
+            }}
+            className="relative inline-flex items-center gap-1 h-8 px-2.5 rounded-lg text-xs border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+            title="检查客户端更新"
+          >
+            <ArrowUpCircle className="w-3.5 h-3.5" />
+            <span className="font-mono-num">{engine.version || '更新'}</span>
+            {updateCheck?.has_update && (
+              <span className="w-1.5 h-1.5 rounded-full bg-[var(--status-warn)]" />
+            )}
+          </button>
+          <button
+            onClick={() => setDark((d) => !d)}
+            className="p-2 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+            title="切换主题"
+          >
+            {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          </button>
+        </div>
 
         <div className="w-full max-w-[360px] space-y-5">
           <div className="text-center space-y-1">
@@ -431,6 +780,7 @@ export default function App() {
             </div>
           </form>
         </div>
+        {renderUpdateModal()}
       </div>
     );
   }
@@ -500,6 +850,26 @@ export default function App() {
           >
             <Power className="w-3.5 h-3.5" />
             <span>自启</span>
+          </button>
+
+          <button
+            onClick={() => {
+              setUpdateBanner(null);
+              setUpdateModalOpen(true);
+            }}
+            title={
+              updateCheck?.has_update
+                ? `发现新版本 ${updateCheck.latest_version}，点击更新`
+                : `当前版本 ${engine.version || ''}，点击检查更新`
+            }
+            className={`relative inline-flex items-center gap-1 h-8 px-2.5 rounded-lg text-xs border transition-colors cursor-pointer ${
+              updateCheck?.has_update
+                ? 'border-[var(--status-warn)]/50 bg-[var(--status-warn-bg)] text-[var(--status-warn)]'
+                : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
+            }`}
+          >
+            <ArrowUpCircle className="w-3.5 h-3.5" />
+            <span className="font-mono-num">{updateCheck?.has_update ? '有更新' : engine.version || '更新'}</span>
           </button>
 
           <button
@@ -839,6 +1209,8 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {renderUpdateModal()}
     </div>
   );
 }

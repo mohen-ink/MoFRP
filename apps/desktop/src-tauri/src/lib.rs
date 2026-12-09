@@ -48,6 +48,49 @@ fn get_sidecar_info(state: State<'_, AppState>) -> SidecarInfo {
     state.0.lock().unwrap().info.clone()
 }
 
+#[tauri::command]
+fn launch_installer_and_quit(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    installer_path: String,
+) -> Result<(), String> {
+    let allowed_dir = std::env::temp_dir().join("mofrp-update");
+    let canon_dir = std::fs::canonicalize(&allowed_dir)
+        .map_err(|e| format!("无法定位更新缓存目录: {e}"))?;
+    let canon_target = std::fs::canonicalize(&installer_path)
+        .map_err(|e| format!("安装包不存在或无法访问: {e}"))?;
+    if !canon_target.starts_with(&canon_dir) || !canon_target.is_file() {
+        return Err("非法安装包路径".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let is_exe = canon_target
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false);
+        if !is_exe {
+            return Err("仅支持运行 .exe 安装程序".into());
+        }
+    }
+
+    // Stop sidecar first so mofrp-client.exe is unlocked before NSIS overwrites it.
+    if let Ok(mut guard) = state.0.lock() {
+        guard.shutdown();
+    }
+
+    Command::new(&canon_target)
+        .spawn()
+        .map_err(|e| format!("启动安装程序失败: {e}"))?;
+
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        handle.exit(0);
+    });
+    Ok(())
+}
+
 fn generate_hex_secret() -> String {
     let mut rng = rand::rng();
     let mut bytes = [0u8; 24];
@@ -168,7 +211,10 @@ pub fn run() {
             Some(vec!["--minimized"]),
         ))
         .manage(AppState(Mutex::new(sidecar)))
-        .invoke_handler(tauri::generate_handler![get_sidecar_info])
+        .invoke_handler(tauri::generate_handler![
+            get_sidecar_info,
+            launch_installer_and_quit
+        ])
         .setup(|app| {
             let show_item = MenuItem::with_id(app, "show", "打开 MoFRP", true, None::<&str>)?;
             let pause_item = MenuItem::with_id(app, "pause", "暂停全部隧道", true, None::<&str>)?;

@@ -30,13 +30,61 @@ export interface LogEntry {
   message: string;
 }
 
+export interface ClientUpdateConfig {
+  github_repo: string;
+  use_github_mirror: boolean;
+  github_mirror: string;
+  proxy_url: string;
+}
+
+export interface ClientUpdateOptions {
+  tag?: string;
+  github_repo?: string;
+  use_github_mirror?: boolean;
+  github_mirror?: string;
+  proxy_url?: string;
+  mode?: 'desktop' | 'cli';
+}
+
+export interface ClientUpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_url: string;
+  release_notes: string;
+  published_at: string;
+  asset_name: string;
+  github_repo: string;
+  use_github_mirror: boolean;
+  github_mirror: string;
+  proxy_url: string;
+}
+
+export interface ClientUpdateProgress {
+  active: boolean;
+  stage: 'idle' | 'checking' | 'downloading' | 'verifying' | 'ready' | 'replaced' | 'error';
+  version?: string;
+  asset_name?: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  message?: string;
+  error?: string;
+  installer_path?: string;
+}
+
 export interface EngineState {
+  version?: string;
   logged_in: boolean;
   connected: boolean;
   paused: boolean;
   last_error?: string;
   session?: EngineSession;
   statuses: TunnelRuntimeStatus[];
+  update?: ClientUpdateProgress;
+}
+
+export async function launchInstallerAndQuit(installerPath: string): Promise<void> {
+  await invoke('launch_installer_and_quit', { installerPath });
 }
 
 export async function getSidecarInfo(): Promise<SidecarInfo> {
@@ -107,6 +155,28 @@ export class SidecarIPC {
 
   logs() {
     return this.req<{ logs: LogEntry[] }>('/ipc/logs');
+  }
+
+  getUpdateConfig() {
+    return this.req<ClientUpdateConfig>('/ipc/update/config');
+  }
+
+  saveUpdateConfig(cfg: ClientUpdateConfig) {
+    return this.req<ClientUpdateConfig>('/ipc/update/config', 'POST', cfg);
+  }
+
+  checkUpdate(opts: ClientUpdateOptions = {}) {
+    return this.req<ClientUpdateCheckResult>('/ipc/update/check', 'POST', {
+      mode: 'desktop',
+      ...opts,
+    });
+  }
+
+  applyUpdate(opts: ClientUpdateOptions = {}) {
+    return this.req<EngineState>('/ipc/update/apply', 'POST', {
+      mode: 'desktop',
+      ...opts,
+    });
   }
 
   connectWS(onMessage: (msg: { type: string; data: any }) => void): () => void {
