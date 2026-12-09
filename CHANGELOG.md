@@ -2,6 +2,19 @@
 
 All notable changes to **MoFRP** will be documented in this file.
 
+## [v0.1.7]
+
+### 新增
+- **桌面端沉浸式窗口与界面重绘**：改为无边框自绘标题栏，支持拖动、双击最大化、最小化/最大化/关闭到托盘，标题栏展示连接状态与版本；主界面重绘为状态面板、统计瓦片与隧道卡片布局，登录页改为分段式登录方式，日志抽屉支持本地清空，并统一圆角、悬停与状态动效。
+- **按组件发布与更新提示**：每个 Release 附带 `components.json`，标记本次真实变更的 master / node / client / desktop；桌面端、Master 与节点页只在自身组件变化时提示更新，避免仅发布其他组件时被误报为有新版本。老 Release 无清单时自动回退到版本比较。
+- **控制通道协议版本协商**：node/client 握手携带 `protocol_version`，Master 对版本不一致的组件记录警告并继续兼容运行，支持混版本滚动升级。
+
+### 变更
+- **版本单一来源**：`VERSION` 成为唯一版本源，新增 `scripts/sync-version.mjs` 同步 Tauri 与桌面端 manifest；CI 在打 tag 时校验一致性，发版流水线基于上一个 tag 自动生成并上传变更清单。
+
+### 修复
+- **桌面端安装包注册版本滞后**：`tauri.conf.json` 此前停留在 0.1.5，导致 v0.1.6 安装包在系统中显示旧版本；现由 `VERSION` 统一驱动并加入 CI 校验。
+
 ## [v0.1.6] - 2026-12-09
 
 ### 修复
