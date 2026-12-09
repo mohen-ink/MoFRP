@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Plus, Pencil, Trash2, KeyRound, Terminal, RefreshCw } from 'lucide-react';
+import { Plus, Pencil, Trash2, KeyRound, Terminal, RefreshCw, ArrowUpCircle, ShieldCheck } from 'lucide-react';
 import { formatTime, type Node } from '@mofrp/shared';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -22,14 +22,18 @@ export function NodesPage() {
   const [deployInfo, setDeployInfo] = useState<{ node: Node; secret: string } | null>(null);
   const [err, setErr] = useState('');
   const [saving, setSaving] = useState(false);
+  const [syncedVersion, setSyncedVersion] = useState('');
+  const [masterVersion, setMasterVersion] = useState('');
+  const [updatingNodeId, setUpdatingNodeId] = useState<number | null>(null);
 
   const [form, setForm] = useState({
     name: '',
     host: '',
     bind_port: 7000,
-    vhost_http_port: 8080,
-    vhost_https_port: 8443,
+    vhost_http_port: 80,
+    vhost_https_port: 443,
     subdomain_host: '',
+    auto_https: false,
     allow_ports: '10000-20000',
     allow_protocols: 'tcp,udp,http,https',
     is_public: true,
@@ -40,10 +44,17 @@ export function NodesPage() {
     try {
       const res = await api.listNodes();
       setNodes(res.nodes || []);
+      if (isAdmin) {
+        const ver = await api.getSystemVersion().catch(() => null);
+        if (ver) {
+          setMasterVersion(ver.version || '');
+          setSyncedVersion(ver.synced_version || '');
+        }
+      }
     } catch {
       // ignore
     }
-  }, [api]);
+  }, [api, isAdmin]);
 
   useEffect(() => {
     load();
@@ -56,9 +67,10 @@ export function NodesPage() {
       name: '',
       host: '',
       bind_port: 7000,
-      vhost_http_port: 8080,
-      vhost_https_port: 8443,
+      vhost_http_port: 80,
+      vhost_https_port: 443,
       subdomain_host: '',
+      auto_https: false,
       allow_ports: '10000-20000',
       allow_protocols: 'tcp,udp,http,https',
       is_public: true,
@@ -77,6 +89,7 @@ export function NodesPage() {
       vhost_http_port: n.vhost_http_port,
       vhost_https_port: n.vhost_https_port,
       subdomain_host: n.subdomain_host,
+      auto_https: !!n.auto_https,
       allow_ports: n.allow_ports,
       allow_protocols: n.allow_protocols,
       is_public: n.is_public,
@@ -122,7 +135,26 @@ export function NodesPage() {
     }
   };
 
+  const handleNodeOTA = async (n: Node) => {
+    const target = syncedVersion || masterVersion || '最新版本';
+    if (!confirm(`确定向节点「${n.name}」下发一键更新至 ${target} 吗？\n节点将优先从 Master 内置下载仓拉取并自动重启（约中断 3 秒）。`)) {
+      return;
+    }
+    setUpdatingNodeId(n.id);
+    try {
+      await api.triggerNodeUpdate(n.id);
+      await load();
+    } catch (e: any) {
+      alert(e?.message || '触发节点更新失败');
+    } finally {
+      setUpdatingNodeId(null);
+    }
+  };
+
   const masterOrigin = window.location.origin;
+  const oneClickInstallCmd = deployInfo
+    ? `curl -fsSL ${masterOrigin}/install-node.sh | sudo bash -s -- --master ${masterOrigin} --node-id ${deployInfo.node.id} --secret ${deployInfo.secret}`
+    : '';
   const deployCmd = deployInfo
     ? `./mofrp-node --master ${masterOrigin} --node-id ${deployInfo.node.id} --secret ${deployInfo.secret}`
     : '';
@@ -160,23 +192,51 @@ export function NodesPage() {
             <Card key={n.id} className="p-5 space-y-4">
               <div className="flex items-start justify-between gap-3">
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <h3 className="text-sm font-semibold text-[var(--text-primary)]">{n.name}</h3>
                     <span className="font-mono-num text-[11px] text-[var(--text-muted)]">#{n.id}</span>
                     <StatusBadge
                       status={n.status === 'online' ? 'ok' : 'muted'}
                       label={n.status === 'online' ? '在线' : '离线'}
                     />
+                    {n.version && (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-mono-num bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+                        {n.version}
+                      </span>
+                    )}
+                    {n.auto_https && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-[var(--status-ok-bg)] text-[var(--status-ok)]">
+                        <ShieldCheck className="w-3 h-3" />
+                        Auto-HTTPS
+                      </span>
+                    )}
                     {!n.is_public && <StatusBadge status="warn" label="授权可见" />}
                   </div>
                   {n.description && (
                     <p className="text-xs text-[var(--text-secondary)] mt-1">{n.description}</p>
                   )}
+                  {n.update_status && (
+                    <div className="mt-1.5 text-[11px] font-mono-num text-[var(--status-warn)]">
+                      OTA [{n.update_status}]: {n.update_message}
+                    </div>
+                  )}
                 </div>
 
                 {isAdmin && (
-                  <div className="flex items-center gap-1">
-                    <Button variant="ghost" size="icon" onClick={() => handleResetSecret(n)} title="重置密钥并查看部署命令">
+                  <div className="flex items-center gap-1 shrink-0">
+                    {n.status === 'online' && (
+                      <Button
+                        variant={syncedVersion && n.version !== syncedVersion ? 'primary' : 'secondary'}
+                        size="sm"
+                        disabled={updatingNodeId === n.id}
+                        onClick={() => handleNodeOTA(n)}
+                        title="从 Master 内置下载仓一键更新此节点"
+                      >
+                        <ArrowUpCircle className="w-3.5 h-3.5" />
+                        {updatingNodeId === n.id ? '下发中...' : '一键更新'}
+                      </Button>
+                    )}
+                    <Button variant="ghost" size="icon" onClick={() => handleResetSecret(n)} title="重置密钥并查看一键部署命令">
                       <KeyRound className="w-3.5 h-3.5" />
                     </Button>
                     <Button variant="ghost" size="icon" onClick={() => openEdit(n)} title="编辑节点">
@@ -339,27 +399,42 @@ export function NodesPage() {
       {/* Node Deploy Secret Modal */}
       <Modal
         open={!!deployInfo}
-        title="节点部署命令（密钥仅展示一次）"
+        title="节点一键部署命令（密钥仅展示一次）"
         onClose={() => setDeployInfo(null)}
         width="max-w-xl"
       >
         {deployInfo && (
           <div className="space-y-4">
-            <p className="text-xs text-[var(--text-secondary)]">
-              在目标服务器运行以下命令即可接入管理平面并自动在内存中启动 <span className="font-mono-num">frp/server</span>，无需手动编写任何配置文件。
+            <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+              在目标 Linux 服务器运行下方命令，将自动识别架构、优先从本 Master 下载二进制、配置 <span className="font-mono-num">systemd</span> 守护进程并启动纯内存 <span className="font-mono-num">frp/server</span>。
             </p>
             <div className="p-3.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-subtle)] space-y-2">
               <div className="flex items-center justify-between">
-                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-primary)]">
                   <Terminal className="w-3.5 h-3.5" />
-                  启动命令
+                  Linux 一键安装命令（推荐 · systemd）
                 </span>
-                <CopyButton text={deployCmd} label="复制命令" />
+                <CopyButton text={oneClickInstallCmd} label="复制一键命令" />
               </div>
               <pre className="font-mono-num text-xs text-[var(--text-primary)] whitespace-pre-wrap break-all m-0">
-                {deployCmd}
+                {oneClickInstallCmd}
               </pre>
             </div>
+
+            <details className="rounded-lg border border-[var(--border-subtle)] p-3 text-xs">
+              <summary className="cursor-pointer text-[var(--text-secondary)] select-none">
+                已有二进制？展开查看手动启动命令
+              </summary>
+              <div className="mt-2.5 space-y-2">
+                <div className="flex justify-end">
+                  <CopyButton text={deployCmd} label="复制裸命令" />
+                </div>
+                <pre className="font-mono-num text-[11px] text-[var(--text-secondary)] whitespace-pre-wrap break-all m-0">
+                  {deployCmd}
+                </pre>
+              </div>
+            </details>
+
             <div className="flex justify-end">
               <Button onClick={() => setDeployInfo(null)}>我已保存</Button>
             </div>

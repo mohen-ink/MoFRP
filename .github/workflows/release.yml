@@ -1,0 +1,210 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-go:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate tag and version
+        id: meta
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag '$TAG' does not match required vx.y.z format."
+            exit 1
+          fi
+          if [[ -f VERSION ]]; then
+            FILE_VER="$(tr -d ' \r\n' < VERSION)"
+            if [[ "$FILE_VER" != "$TAG" && "v$FILE_VER" != "$TAG" ]]; then
+              echo "::error::VERSION file ($FILE_VER) does not match tag ($TAG)."
+              exit 1
+            fi
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        shell: python3 {0}
+        run: |
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          tag = os.environ["TAG"].strip()
+          bare = tag.lstrip("v")
+          changelog_path = Path("CHANGELOG.md")
+          if not changelog_path.is_file():
+              print("::error::CHANGELOG.md not found.", file=sys.stderr)
+              sys.exit(1)
+
+          lines = changelog_path.read_text(encoding="utf-8").splitlines()
+          header_re = re.compile(
+              rf"^##\s+\[?v?{re.escape(bare)}\]?(?:\s*[-—–]\s*.*)?\s*$"
+          )
+
+          collecting = False
+          section: list[str] = []
+          for line in lines:
+              if not collecting:
+                  if header_re.match(line.strip()):
+                      collecting = True
+              else:
+                  if re.match(r"^##\s+", line):
+                      break
+                  section.append(line)
+
+          notes = "\n".join(section).strip()
+          if not collecting or not notes:
+              print(
+                  f"::error::No changelog entry found for {tag} in CHANGELOG.md.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          Path("release_notes.md").write_text(notes + "\n", encoding="utf-8")
+          print(f"Extracted {len(notes)} chars of release notes for {tag}.")
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Build embedded React Web Console
+        run: |
+          npm ci
+          npm run build:web
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Cross-compile Go binaries (Linux amd64/arm64 + Windows amd64)
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p dist
+          LDFLAGS="-s -w -X mofrp/pkg/version.Version=${TAG}"
+
+          for arch in amd64 arm64; do
+            GOOS=linux GOARCH=$arch go build -trimpath -ldflags="$LDFLAGS" -o "dist/mofrp-master-linux-${arch}" ./cmd/master
+            GOOS=linux GOARCH=$arch go build -trimpath -ldflags="$LDFLAGS" -o "dist/mofrp-node-linux-${arch}" ./cmd/node
+            GOOS=linux GOARCH=$arch go build -trimpath -ldflags="$LDFLAGS" -o "dist/mofrp-client-linux-${arch}" ./cmd/client
+          done
+
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="$LDFLAGS" -o "dist/mofrp-client-windows-amd64.exe" ./cmd/client
+          ls -lh dist
+
+      - name: Upload Go artifacts and release notes
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-dist
+          path: |
+            dist/*
+            release_notes.md
+
+  build-desktop:
+    needs: build-go
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Go artifacts (for Windows sidecar)
+        uses: actions/download-artifact@v4
+        with:
+          name: go-dist
+          path: staged-go
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Stage mofrp-client sidecar & build Tauri v2 NSIS installer
+        shell: pwsh
+        run: |
+          $binDir = "apps/desktop/src-tauri/binaries"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          Copy-Item -Force "staged-go/dist/mofrp-client-windows-amd64.exe" "$binDir/mofrp-client-x86_64-pc-windows-msvc.exe"
+          npm --workspace @mofrp/desktop run tauri build
+
+          New-Item -ItemType Directory -Force -Path "desktop-dist" | Out-Null
+          $nsis = Get-ChildItem -Path "apps/desktop/src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $nsis) {
+            throw "NSIS installer not found in bundle/nsis"
+          }
+          Copy-Item -Force $nsis.FullName "desktop-dist/MoFRP-Setup-windows-amd64.exe"
+          Get-ChildItem "desktop-dist"
+
+      - name: Upload Windows Desktop installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-dist
+          path: desktop-dist/MoFRP-Setup-windows-amd64.exe
+
+  publish:
+    needs: [build-go, build-desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Go artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: go-dist
+          path: publish-stage
+
+      - name: Download Windows Desktop installer
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-dist
+          path: publish-stage/dist
+
+      - name: Generate unified SHA256SUMS
+        shell: bash
+        run: |
+          cd publish-stage/dist
+          sha256sum mofrp-* MoFRP-* > SHA256SUMS
+          cat SHA256SUMS
+          ls -lh
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build-go.outputs.tag }}
+        shell: bash
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --title "MoFRP ${TAG}" \
+              --notes-file publish-stage/release_notes.md
+            gh release upload "$TAG" publish-stage/dist/* --clobber
+          else
+            gh release create "$TAG" publish-stage/dist/* \
+              --verify-tag \
+              --title "MoFRP ${TAG}" \
+              --notes-file publish-stage/release_notes.md
+          fi

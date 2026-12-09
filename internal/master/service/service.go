@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -34,16 +35,30 @@ type JWTClaims struct {
 }
 
 type MasterService struct {
-	Store     *store.Store
-	Hub       *hub.Hub
-	JWTSecret []byte
+	Store         *store.Store
+	Hub           *hub.Hub
+	JWTSecret     []byte
+	EncKey        string
+	DownloadsDir  string
+	selfRestartFn func()
+
+	certMu   sync.Mutex
+	updateMu sync.Mutex
 }
 
 func NewMasterService(st *store.Store, h *hub.Hub, jwtSecret string) *MasterService {
+	encKey := ""
+	if cfg, err := st.GetSettings(); err == nil && cfg.EncKey != "" {
+		encKey = cfg.EncKey
+	} else {
+		encKey, _ = crypto.RandomHex(32)
+	}
 	svc := &MasterService{
-		Store:     st,
-		Hub:       h,
-		JWTSecret: []byte(jwtSecret),
+		Store:        st,
+		Hub:          h,
+		JWTSecret:    []byte(jwtSecret),
+		EncKey:       encKey,
+		DownloadsDir: "./data/downloads",
 	}
 	h.Callbacks = hub.Callbacks{
 		OnNodeConnected: func(nodeID uint) {
@@ -86,6 +101,16 @@ func NewMasterService(st *store.Store, h *hub.Hub, jwtSecret string) *MasterServ
 		},
 	}
 	return svc
+}
+
+func (s *MasterService) SetDownloadsDir(dir string) {
+	if strings.TrimSpace(dir) != "" {
+		s.DownloadsDir = strings.TrimSpace(dir)
+	}
+}
+
+func (s *MasterService) SetSelfRestartFunc(fn func()) {
+	s.selfRestartFn = fn
 }
 
 // --- JWT & Auth ---
@@ -345,9 +370,9 @@ func (s *MasterService) VerifyNodeAuth(nodeID uint, secret string) (*store.Node,
 }
 
 func computeNodeConfigHash(n *store.Node) string {
-	raw := fmt.Sprintf("%d|%s|%d|%d|%d|%s|%s|%s|%s",
+	raw := fmt.Sprintf("%d|%s|%d|%d|%d|%s|%t|%s|%s|%s",
 		n.ID, n.Host, n.BindPort, n.VhostHTTPPort, n.VhostHTTPSPort,
-		n.SubDomainHost, n.AllowPorts, n.AllowProtocols, n.SharedToken)
+		n.SubDomainHost, n.AutoHTTPS, n.AllowPorts, n.AllowProtocols, n.SharedToken)
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:8])
 }

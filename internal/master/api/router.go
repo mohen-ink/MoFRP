@@ -86,8 +86,25 @@ func (s *Server) Engine() *gin.Engine {
 			admin.PUT("/nodes/:id", s.handleUpdateNode)
 			admin.DELETE("/nodes/:id", s.handleDeleteNode)
 			admin.POST("/nodes/:id/reset-secret", s.handleResetNodeSecret)
+			admin.POST("/nodes/:id/update", s.handleNodeOTAUpdate)
 			admin.GET("/nodes/:id/permissions", s.handleGetNodePermissions)
 			admin.PUT("/nodes/:id/permissions", s.handleSetNodePermissions)
+
+			admin.GET("/dns-providers", s.handleListDNSProviders)
+			admin.POST("/dns-providers", s.handleCreateDNSProvider)
+			admin.DELETE("/dns-providers/:id", s.handleDeleteDNSProvider)
+
+			admin.GET("/certificates", s.handleListCertificates)
+			admin.POST("/certificates/issue", s.handleIssueCertificate)
+			admin.POST("/certificates/manual", s.handleUploadManualCertificate)
+			admin.POST("/certificates/:id/renew", s.handleRenewCertificate)
+			admin.DELETE("/certificates/:id", s.handleDeleteCertificate)
+
+			admin.GET("/system/version", s.handleSystemVersion)
+			admin.GET("/system/update/check", s.handleCheckUpdate)
+			admin.POST("/system/update/sync", s.handleSyncDownloads)
+			admin.POST("/system/update/master", s.handleSelfUpdateMaster)
+			admin.GET("/system/downloads", s.handleListDownloads)
 
 			admin.GET("/users", s.handleListUsers)
 			admin.POST("/users", s.handleCreateUser)
@@ -104,6 +121,10 @@ func (s *Server) Engine() *gin.Engine {
 			admin.GET("/audit-logs", s.handleListAuditLogs)
 		}
 	}
+
+	// Public built-in downloads & Linux node one-click installer
+	r.GET("/downloads/:filename", s.handleDownloadAsset)
+	r.GET("/install-node.sh", s.handleInstallNodeScript)
 
 	// WebSocket control channels
 	r.GET("/ws/node", s.handleNodeWS)
@@ -257,9 +278,16 @@ func (s *Server) handleNodeWS(c *gin.Context) {
 			if json.Unmarshal(env.Payload, &p) == nil {
 				now := time.Now()
 				s.Svc.Store.DB.Model(&store.Node{}).Where("id = ?", node.ID).Updates(map[string]any{
-					"version":      p.Version,
-					"os_arch":      p.OSArch,
-					"last_seen_at": now,
+					"version":        p.Version,
+					"os_arch":        p.OSArch,
+					"update_status":  "",
+					"update_message": "",
+					"last_seen_at":   now,
+				})
+				s.Svc.Hub.BroadcastUI(protocol.TypeUINodeStatus, map[string]any{
+					"node_id": node.ID,
+					"status":  store.NodeStatusOnline,
+					"version": p.Version,
 				})
 			}
 		case protocol.TypeNodeHeartbeat:
@@ -309,6 +337,20 @@ func (s *Server) handleNodeWS(c *gin.Context) {
 			if json.Unmarshal(env.Payload, &rep) == nil {
 				rep.NodeID = node.ID
 				s.Svc.HandleTrafficReport(rep)
+			}
+		case protocol.TypeNodeUpdateStatus:
+			var st protocol.NodeUpdateStatusPayload
+			if json.Unmarshal(env.Payload, &st) == nil {
+				s.Svc.Store.DB.Model(&store.Node{}).Where("id = ?", node.ID).Updates(map[string]any{
+					"update_status":  st.Status,
+					"update_message": st.Message,
+				})
+				s.Svc.Hub.BroadcastUI(protocol.TypeUINodeStatus, map[string]any{
+					"node_id":        node.ID,
+					"update_status":  st.Status,
+					"update_message": st.Message,
+					"version":        st.Version,
+				})
 			}
 		}
 	}

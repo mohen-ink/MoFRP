@@ -31,6 +31,7 @@ type NodeInput struct {
 	VhostHTTPPort  int    `json:"vhost_http_port"`
 	VhostHTTPSPort int    `json:"vhost_https_port"`
 	SubDomainHost  string `json:"subdomain_host"`
+	AutoHTTPS      *bool  `json:"auto_https"`
 	AllowPorts     string `json:"allow_ports"`
 	AllowProtocols string `json:"allow_protocols"`
 	IsPublic       *bool  `json:"is_public"`
@@ -67,6 +68,11 @@ func (s *MasterService) CreateNode(actorID uint, actorName string, in NodeInput,
 		return nil, "", err
 	}
 
+	autoHTTPS := false
+	if in.AutoHTTPS != nil {
+		autoHTTPS = *in.AutoHTTPS
+	}
+
 	node := store.Node{
 		Name:           strings.TrimSpace(in.Name),
 		Host:           strings.TrimSpace(in.Host),
@@ -74,6 +80,7 @@ func (s *MasterService) CreateNode(actorID uint, actorName string, in NodeInput,
 		VhostHTTPPort:  in.VhostHTTPPort,
 		VhostHTTPSPort: in.VhostHTTPSPort,
 		SubDomainHost:  strings.ToLower(strings.TrimSpace(in.SubDomainHost)),
+		AutoHTTPS:      autoHTTPS,
 		AllowPorts:     strings.TrimSpace(in.AllowPorts),
 		AllowProtocols: normalizeProtocols(in.AllowProtocols),
 		SecretHash:     crypto.SHA256Hex(plainSecret),
@@ -106,6 +113,9 @@ func (s *MasterService) UpdateNode(actorID uint, actorName string, nodeID uint, 
 	node.VhostHTTPPort = in.VhostHTTPPort
 	node.VhostHTTPSPort = in.VhostHTTPSPort
 	node.SubDomainHost = strings.ToLower(strings.TrimSpace(in.SubDomainHost))
+	if in.AutoHTTPS != nil {
+		node.AutoHTTPS = *in.AutoHTTPS
+	}
 	if strings.TrimSpace(in.AllowPorts) != "" {
 		if _, err := types.NewPortsRangeSliceFromString(in.AllowPorts); err != nil {
 			return nil, fmt.Errorf("%w: invalid allow_ports: %v", ErrBadRequest, err)
@@ -161,6 +171,17 @@ func (s *MasterService) PushNodeConfig(nodeID uint) error {
 		AllowPorts:     node.AllowPorts,
 		AllowProtocols: node.AllowProtocols,
 		SharedToken:    node.SharedToken,
+		AutoHTTPS:      node.AutoHTTPS,
+	}
+	if node.AutoHTTPS {
+		var cert store.Certificate
+		if err := s.Store.DB.Where("node_id = ? AND status = ?", node.ID, store.CertStatusValid).First(&cert).Error; err == nil && cert.CertPEM != "" && cert.KeyPEMEnc != "" {
+			if keyPEM, err := crypto.DecryptString(s.EncKey, cert.KeyPEMEnc); err == nil && keyPEM != "" {
+				payload.TLSCertPEM = cert.CertPEM
+				payload.TLSKeyPEM = keyPEM
+				payload.CertFingerprint = cert.Fingerprint
+			}
+		}
 	}
 	return s.Hub.SendToNode(node.ID, protocol.TypeNodeConfigPush, payload)
 }
@@ -488,6 +509,7 @@ func (s *MasterService) SyncClientTunnels(clientID uint) error {
 			NodeVhostHTTPPort:  t.Node.VhostHTTPPort,
 			NodeVhostHTTPSPort: t.Node.VhostHTTPSPort,
 			NodeSubDomainHost:  t.Node.SubDomainHost,
+			NodeAutoHTTPS:      t.Node.AutoHTTPS,
 			Protocol:           t.Protocol,
 			LocalIP:            t.LocalIP,
 			LocalPort:          t.LocalPort,

@@ -70,6 +70,8 @@ func Open(dsn string) (*Store, error) {
 		&Tunnel{},
 		&TrafficHourly{},
 		&AuditLog{},
+		&DNSProvider{},
+		&Certificate{},
 	); err != nil {
 		return nil, fmt.Errorf("auto migrate: %w", err)
 	}
@@ -85,6 +87,18 @@ func (s *Store) ensureDefaults() error {
 	var setting SystemSetting
 	err := s.DB.First(&setting, 1).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		jwtSec, err := crypto.RandomHex(32)
+		if err != nil {
+			return err
+		}
+		tokSec, err := crypto.RandomHex(32)
+		if err != nil {
+			return err
+		}
+		encKey, err := crypto.RandomHex(32)
+		if err != nil {
+			return err
+		}
 		setting = SystemSetting{
 			ID:                    1,
 			SiteName:              "MoFRP",
@@ -93,12 +107,52 @@ func (s *Store) ensureDefaults() error {
 			DefaultMaxBandwidth:   20,
 			DefaultTrafficQuotaGB: 100,
 			ReservedSubdomains:    DefaultReservedSubdomains,
+			JWTSecret:             jwtSec,
+			TokenSecret:           tokSec,
+			EncKey:                encKey,
+			GitHubRepo:            "mohen-ink/MoFRP",
+			GitHubMirror:          "https://ghfast.top/",
+			UseGitHubMirror:       true,
 		}
 		if err := s.DB.Create(&setting).Error; err != nil {
 			return err
 		}
+		return nil
 	} else if err != nil {
 		return err
+	}
+
+	dirty := false
+	if setting.JWTSecret == "" {
+		if v, err := crypto.RandomHex(32); err == nil {
+			setting.JWTSecret = v
+			dirty = true
+		}
+	}
+	if setting.TokenSecret == "" {
+		if v, err := crypto.RandomHex(32); err == nil {
+			setting.TokenSecret = v
+			dirty = true
+		}
+	}
+	if setting.EncKey == "" {
+		if v, err := crypto.RandomHex(32); err == nil {
+			setting.EncKey = v
+			dirty = true
+		}
+	}
+	if setting.GitHubRepo == "" {
+		setting.GitHubRepo = "mohen-ink/MoFRP"
+		dirty = true
+	}
+	if setting.GitHubMirror == "" {
+		setting.GitHubMirror = "https://ghfast.top/"
+		dirty = true
+	}
+	if dirty {
+		if err := s.DB.Save(&setting).Error; err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -149,10 +203,12 @@ func (s *Store) EnsureAdmin(username, password string) (bool, string, error) {
 
 // ResetRuntimeStatuses resets transient online states on Master boot.
 func (s *Store) ResetRuntimeStatuses() {
-	s.DB.Model(&Node{}).Where("status != ?", NodeStatusOffline).Updates(map[string]any{
+	s.DB.Model(&Node{}).Where("status != ? OR update_status != ''", NodeStatusOffline).Updates(map[string]any{
 		"status":         NodeStatusOffline,
 		"active_conns":   0,
 		"active_proxies": 0,
+		"update_status":  "",
+		"update_message": "",
 	})
 	s.DB.Model(&Client{}).Where("status != ?", ClientStatusOffline).Update("status", ClientStatusOffline)
 	s.DB.Model(&Tunnel{}).Where("run_status != ?", TunnelRunStopped).Updates(map[string]any{

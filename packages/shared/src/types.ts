@@ -18,6 +18,7 @@ export interface Node {
   vhost_http_port: number;
   vhost_https_port: number;
   subdomain_host: string;
+  auto_https: boolean;
   allow_ports: string;
   allow_protocols: string;
   is_public: boolean;
@@ -27,6 +28,8 @@ export interface Node {
   os_arch: string;
   active_conns: number;
   active_proxies: number;
+  update_status?: string;
+  update_message?: string;
   last_seen_at?: string;
 }
 
@@ -87,6 +90,75 @@ export interface SystemSettings {
   default_max_bandwidth_mbps: number;
   default_traffic_quota_gb: number;
   reserved_subdomains: string;
+  github_repo: string;
+  github_mirror: string;
+  use_github_mirror: boolean;
+  synced_version: string;
+  download_base_url: string;
+}
+
+export interface DNSProvider {
+  id: number;
+  name: string;
+  provider: string;
+  token_preview: string;
+  email: string;
+  use_staging: boolean;
+  created_at: string;
+}
+
+export interface Certificate {
+  id: number;
+  node_id: number;
+  provider_id?: number | null;
+  domain: string;
+  source: 'acme' | 'manual';
+  fingerprint: string;
+  not_after?: string | null;
+  status: 'valid' | 'issuing' | 'error' | 'expired' | 'pending';
+  last_error: string;
+  auto_renew: boolean;
+  updated_at: string;
+  node?: Node;
+  provider?: DNSProvider;
+}
+
+export interface DownloadItem {
+  name: string;
+  size: number;
+  sha256: string;
+  updated_at: string;
+}
+
+export interface SystemVersionInfo {
+  version: string;
+  synced_version: string;
+  downloads: DownloadItem[];
+  github_repo?: string;
+  github_mirror?: string;
+  use_github_mirror?: boolean;
+  download_base_url?: string;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  synced_version: string;
+  has_update: boolean;
+  release_url: string;
+  release_notes: string;
+  published_at: string;
+  assets: string[];
+  use_github_mirror: boolean;
+  github_mirror: string;
+  github_repo: string;
+}
+
+export interface SyncResult {
+  version: string;
+  synced: string[];
+  skipped?: string[];
+  restarting?: boolean;
 }
 
 export interface AuditLog {

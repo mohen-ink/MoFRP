@@ -1,6 +1,6 @@
 [package]
 name = "mofrp-desktop"
-version = "1.0.0"
+version = "0.1.0"
 description = "MoFRP Minimalist Tray Desktop Client"
 authors = ["MoFRP"]
 edition = "2021"

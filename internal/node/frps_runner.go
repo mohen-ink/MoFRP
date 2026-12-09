@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"sync"
 
 	"github.com/fatedier/frp/pkg/config/types"
@@ -19,34 +20,50 @@ type trafficBaseline struct {
 	lastOut int64
 }
 
-// FrpsRunner manages the in-memory lifecycle of frp/server.Service and incremental metrics collection.
+// FrpsRunner manages the in-memory lifecycle of frp/server.Service, optional in-memory Auto-HTTPS proxy,
+// and incremental metrics collection.
 type FrpsRunner struct {
-	bridge *PluginBridge
+	bridge     *PluginBridge
+	httpsProxy *HTTPSProxy
 
-	mu         sync.Mutex
-	configHash string
-	svr        *server.Service
-	cancel     context.CancelFunc
-	baselines  map[string]trafficBaseline
+	mu               sync.Mutex
+	configHash       string
+	internalHTTPPort int
+	svr              *server.Service
+	cancel           context.CancelFunc
+	baselines        map[string]trafficBaseline
 }
 
 func NewFrpsRunner(bridge *PluginBridge) *FrpsRunner {
 	return &FrpsRunner{
-		bridge:    bridge,
-		baselines: make(map[string]trafficBaseline),
+		bridge:     bridge,
+		httpsProxy: NewHTTPSProxy(),
+		baselines:  make(map[string]trafficBaseline),
 	}
 }
 
 // ApplyConfig starts or smoothly reloads the in-memory frp/server when Master pushes a new config hash.
+// If only the TLS certificate changes, the in-memory HTTPS proxy hot-swaps the certificate without restarting frps.
 func (r *FrpsRunner) ApplyConfig(cfg protocol.NodeConfigPayload) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	wantAutoHTTPS := cfg.AutoHTTPS && cfg.VhostHTTPSPort > 0 && cfg.TLSCertPEM != "" && cfg.TLSKeyPEM != ""
+
 	if r.svr != nil && r.configHash == cfg.ConfigHash {
+		if wantAutoHTTPS {
+			if err := r.httpsProxy.StartOrUpdate(fmt.Sprintf(":%d", cfg.VhostHTTPSPort), r.internalHTTPPort, cfg.TLSCertPEM, cfg.TLSKeyPEM, cfg.CertFingerprint); err != nil {
+				log.Printf("[node] update Auto-HTTPS proxy failed: %v", err)
+				return err
+			}
+		} else {
+			r.httpsProxy.Close()
+		}
 		return nil
 	}
 
 	// Stop previous instance if reloading
+	r.httpsProxy.Close()
 	if r.svr != nil {
 		log.Printf("[node] config hash changed (%s -> %s), reloading in-memory frp/server...", r.configHash, cfg.ConfigHash)
 		if r.cancel != nil {
@@ -61,12 +78,26 @@ func (r *FrpsRunner) ApplyConfig(cfg protocol.NodeConfigPayload) error {
 		return fmt.Errorf("invalid allow_ports %q: %w", cfg.AllowPorts, err)
 	}
 
+	frpsHTTPPort := cfg.VhostHTTPPort
+	frpsHTTPSPort := cfg.VhostHTTPSPort
+	if wantAutoHTTPS {
+		// Node's in-memory HTTPSProxy takes over VhostHTTPSPort and forwards decrypted HTTP to frps VhostHTTPPort.
+		frpsHTTPSPort = 0
+		if frpsHTTPPort == 0 {
+			p, err := pickFreeLocalPort()
+			if err != nil {
+				return fmt.Errorf("pick internal http port for auto-https: %w", err)
+			}
+			frpsHTTPPort = p
+		}
+	}
+
 	detailedErr := true
 	frpCfg := &v1.ServerConfig{
 		BindAddr:               "0.0.0.0",
 		BindPort:               cfg.BindPort,
-		VhostHTTPPort:          cfg.VhostHTTPPort,
-		VhostHTTPSPort:         cfg.VhostHTTPSPort,
+		VhostHTTPPort:          frpsHTTPPort,
+		VhostHTTPSPort:         frpsHTTPSPort,
 		SubDomainHost:          cfg.SubDomainHost,
 		AllowPorts:             allowPorts,
 		DetailedErrorsToClient: &detailedErr,
@@ -96,14 +127,32 @@ func (r *FrpsRunner) ApplyConfig(cfg protocol.NodeConfigPayload) error {
 	r.svr = svr
 	r.cancel = cancel
 	r.configHash = cfg.ConfigHash
+	r.internalHTTPPort = frpsHTTPPort
 
 	go func() {
-		log.Printf("[node] in-memory frp/server started (bind=:%d, http=:%d, https=:%d, sub=%s, ports=%s)",
-			cfg.BindPort, cfg.VhostHTTPPort, cfg.VhostHTTPSPort, cfg.SubDomainHost, cfg.AllowPorts)
+		log.Printf("[node] in-memory frp/server started (bind=:%d, http=:%d, https=:%d, auto_https=%v, sub=%s, ports=%s)",
+			cfg.BindPort, frpsHTTPPort, cfg.VhostHTTPSPort, wantAutoHTTPS, cfg.SubDomainHost, cfg.AllowPorts)
 		svr.Run(ctx)
 		log.Printf("[node] in-memory frp/server exited")
 	}()
+
+	if wantAutoHTTPS {
+		if err := r.httpsProxy.StartOrUpdate(fmt.Sprintf(":%d", cfg.VhostHTTPSPort), frpsHTTPPort, cfg.TLSCertPEM, cfg.TLSKeyPEM, cfg.CertFingerprint); err != nil {
+			log.Printf("[node] start Auto-HTTPS proxy failed: %v", err)
+			return err
+		}
+	}
 	return nil
+}
+
+func pickFreeLocalPort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port, nil
 }
 
 // CollectTrafficDeltas reads frp's in-memory StatsCollector and computes incremental bytes since last call.
@@ -158,6 +207,7 @@ func (r *FrpsRunner) CollectTrafficDeltas() ([]protocol.ProxyTrafficDelta, int, 
 func (r *FrpsRunner) Close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.httpsProxy.Close()
 	if r.cancel != nil {
 		r.cancel()
 	}

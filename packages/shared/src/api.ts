@@ -1,12 +1,18 @@
 import type {
   AuditLog,
+  Certificate,
   Client,
   DashboardData,
+  DNSProvider,
+  DownloadItem,
   InviteCode,
   Node,
+  SyncResult,
   SystemSettings,
+  SystemVersionInfo,
   Tunnel,
   TunnelPayload,
+  UpdateCheckResult,
   User,
 } from './types';
 
@@ -45,7 +51,7 @@ export class ApiClient {
   }
 
   publicSettings() {
-    return this.request<{ site_name: string; registration_mode: 'closed' | 'invite' | 'open' }>('/api/public/settings');
+    return this.request<{ site_name: string; registration_mode: 'closed' | 'invite' | 'open'; version?: string }>('/api/public/settings');
   }
 
   login(username: string, password: string) {
@@ -102,6 +108,13 @@ export class ApiClient {
 
   resetNodeSecret(id: number) {
     return this.request<{ secret: string }>(`/api/nodes/${id}/reset-secret`, { method: 'POST' });
+  }
+
+  triggerNodeUpdate(id: number) {
+    return this.request<{ ok: boolean; task: { version: string; download_url: string } }>(
+      `/api/nodes/${id}/update`,
+      { method: 'POST' }
+    );
   }
 
   getNodePermissions(id: number) {
@@ -231,5 +244,86 @@ export class ApiClient {
   listAuditLogs(action = '') {
     const qs = action ? `?action=${encodeURIComponent(action)}` : '';
     return this.request<{ logs: AuditLog[] }>(`/api/audit-logs${qs}`);
+  }
+
+  // DNS Providers & Certificates (Admin)
+  listDNSProviders() {
+    return this.request<{ providers: DNSProvider[] }>('/api/dns-providers');
+  }
+
+  createDNSProvider(payload: {
+    name: string;
+    provider?: string;
+    api_token: string;
+    email: string;
+    use_staging?: boolean;
+  }) {
+    return this.request<{ provider: DNSProvider }>('/api/dns-providers', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  deleteDNSProvider(id: number) {
+    return this.request<{ ok: boolean }>(`/api/dns-providers/${id}`, { method: 'DELETE' });
+  }
+
+  listCertificates() {
+    return this.request<{ certificates: Certificate[] }>('/api/certificates');
+  }
+
+  issueCertificate(node_id: number, provider_id: number) {
+    return this.request<{ certificate: Certificate }>('/api/certificates/issue', {
+      method: 'POST',
+      body: JSON.stringify({ node_id, provider_id }),
+    });
+  }
+
+  uploadManualCertificate(node_id: number, cert_pem: string, key_pem: string) {
+    return this.request<{ certificate: Certificate }>('/api/certificates/manual', {
+      method: 'POST',
+      body: JSON.stringify({ node_id, cert_pem, key_pem }),
+    });
+  }
+
+  renewCertificate(id: number) {
+    return this.request<{ certificate: Certificate }>(`/api/certificates/${id}/renew`, {
+      method: 'POST',
+    });
+  }
+
+  deleteCertificate(id: number) {
+    return this.request<{ ok: boolean }>(`/api/certificates/${id}`, { method: 'DELETE' });
+  }
+
+  // System Updates & Built-in Download Repository (Admin)
+  getSystemVersion() {
+    return this.request<SystemVersionInfo>('/api/system/version');
+  }
+
+  checkUpdate(use_mirror?: boolean, mirror?: string) {
+    const q = new URLSearchParams();
+    if (use_mirror !== undefined) q.set('use_mirror', use_mirror ? '1' : '0');
+    if (mirror) q.set('mirror', mirror);
+    const qs = q.toString();
+    return this.request<UpdateCheckResult>(`/api/system/update/check${qs ? `?${qs}` : ''}`);
+  }
+
+  syncDownloads(payload?: { tag?: string; use_mirror?: boolean; mirror_url?: string }) {
+    return this.request<SyncResult>('/api/system/update/sync', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  selfUpdateMaster(payload?: { tag?: string; use_mirror?: boolean; mirror_url?: string }) {
+    return this.request<SyncResult>('/api/system/update/master', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  listDownloads() {
+    return this.request<{ synced_version: string; downloads: DownloadItem[] }>('/api/system/downloads');
   }
 }

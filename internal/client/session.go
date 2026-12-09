@@ -14,9 +14,11 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"mofrp/pkg/version"
 )
 
-const ClientVersion = "1.0.0"
+var ClientVersion = version.Version
 
 // Session holds the local revocable device session (never stores plaintext password or frpc.toml).
 type Session struct {

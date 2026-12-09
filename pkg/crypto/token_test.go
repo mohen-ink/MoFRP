@@ -1,6 +1,8 @@
 package crypto
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -55,5 +57,53 @@ func TestOneTimeTokenExpiry(t *testing.T) {
 	time.Sleep(1100 * time.Millisecond)
 	if _, err := mgr.Consume(token, 2, 3); err != ErrTokenExpired {
 		t.Fatalf("expected ErrTokenExpired, got %v", err)
+	}
+}
+
+func TestAES256GCMEncryptDecrypt(t *testing.T) {
+	keyHex, err := RandomHex(32)
+	if err != nil {
+		t.Fatalf("RandomHex failed: %v", err)
+	}
+	secret := "cf_api_token_super_secret_123456"
+	enc, err := EncryptString(keyHex, secret)
+	if err != nil {
+		t.Fatalf("EncryptString failed: %v", err)
+	}
+	if enc == secret || enc == "" {
+		t.Fatalf("expected encrypted output, got %q", enc)
+	}
+	dec, err := DecryptString(keyHex, enc)
+	if err != nil {
+		t.Fatalf("DecryptString failed: %v", err)
+	}
+	if dec != secret {
+		t.Fatalf("expected %q, got %q", secret, dec)
+	}
+	wrongKey, _ := RandomHex(32)
+	if _, err := DecryptString(wrongKey, enc); err == nil {
+		t.Fatal("expected decryption failure with wrong key")
+	}
+}
+
+func TestSHA256SumsAndVerify(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "sample.bin")
+	if err := os.WriteFile(file, []byte("mofrp-release-binary"), 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	sum, err := FileSHA256(file)
+	if err != nil {
+		t.Fatalf("FileSHA256: %v", err)
+	}
+	if err := VerifySHA256(file, sum); err != nil {
+		t.Fatalf("VerifySHA256 expected pass, got %v", err)
+	}
+	if err := VerifySHA256(file, "0000000000000000000000000000000000000000000000000000000000000000"); err == nil {
+		t.Fatal("expected VerifySHA256 mismatch error")
+	}
+	parsed := ParseSHA256Sums(sum + "  mofrp-node-linux-amd64\n" + sum + " *./mofrp-master-linux-arm64\n")
+	if parsed["mofrp-node-linux-amd64"] != sum || parsed["mofrp-master-linux-arm64"] != sum {
+		t.Fatalf("unexpected parsed sums: %+v", parsed)
 	}
 }

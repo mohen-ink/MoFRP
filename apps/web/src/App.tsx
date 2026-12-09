@@ -6,6 +6,7 @@ import {
   Monitor,
   Users,
   Settings,
+  ShieldCheck,
   LogOut,
   Moon,
   Sun,
@@ -18,10 +19,11 @@ import { TunnelsPage } from './pages/TunnelsPage';
 import { NodesPage } from './pages/NodesPage';
 import { ClientsPage } from './pages/ClientsPage';
 import { UsersPage } from './pages/UsersPage';
+import { CertificatesPage } from './pages/CertificatesPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { Button, Input, Modal } from './components/ui';
 
-type NavKey = 'dashboard' | 'tunnels' | 'nodes' | 'clients' | 'users' | 'settings';
+type NavKey = 'dashboard' | 'tunnels' | 'nodes' | 'clients' | 'certs' | 'users' | 'settings';
 
 function Shell() {
   const { api, user, loading, dark, toggleDark, logout } = useAuth();
@@ -46,6 +48,7 @@ function Shell() {
     { key: 'tunnels', label: '隧道', icon: <ArrowLeftRight className="w-4 h-4" /> },
     { key: 'nodes', label: '节点', icon: <Server className="w-4 h-4" /> },
     { key: 'clients', label: '设备', icon: <Monitor className="w-4 h-4" /> },
+    { key: 'certs', label: '证书管理', icon: <ShieldCheck className="w-4 h-4" />, adminOnly: true },
     { key: 'users', label: '成员与配额', icon: <Users className="w-4 h-4" />, adminOnly: true },
     { key: 'settings', label: '系统与审计', icon: <Settings className="w-4 h-4" />, adminOnly: true },
   ];
@@ -133,6 +136,7 @@ function Shell() {
           {nav === 'tunnels' && <TunnelsPage />}
           {nav === 'nodes' && <NodesPage />}
           {nav === 'clients' && <ClientsPage />}
+          {nav === 'certs' && isAdmin && <CertificatesPage />}
           {nav === 'users' && isAdmin && <UsersPage />}
           {nav === 'settings' && isAdmin && <SettingsPage />}
         </div>

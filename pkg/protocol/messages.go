@@ -48,6 +48,8 @@ const (
 	TypeTrafficReport    = "traffic_report"
 	TypeKickClient       = "kick_client"
 	TypeKickProxy        = "kick_proxy"
+	TypeNodeSelfUpdate   = "node_self_update"
+	TypeNodeUpdateStatus = "node_update_status"
 
 	// Client <-> Master
 	TypeClientHello        = "client_hello"
@@ -94,9 +96,29 @@ type NodeConfigPayload struct {
 	VhostHTTPPort  int    `json:"vhost_http_port"`
 	VhostHTTPSPort int    `json:"vhost_https_port"`
 	SubDomainHost  string `json:"subdomain_host"`
-	AllowPorts     string `json:"allow_ports"`
-	AllowProtocols string `json:"allow_protocols"`
-	SharedToken    string `json:"shared_token"` // internal per-node frp auth token, never given to users directly without conn_token
+	AllowPorts      string `json:"allow_ports"`
+	AllowProtocols  string `json:"allow_protocols"`
+	SharedToken     string `json:"shared_token"` // internal per-node frp auth token, never given to users directly without conn_token
+	AutoHTTPS       bool   `json:"auto_https"`
+	TLSCertPEM      string `json:"tls_cert_pem,omitempty"`
+	TLSKeyPEM       string `json:"tls_key_pem,omitempty"`
+	CertFingerprint string `json:"cert_fingerprint,omitempty"`
+}
+
+// NodeSelfUpdatePayload instructs a node to download a new binary, verify SHA-256, and atomically self-update.
+type NodeSelfUpdatePayload struct {
+	Version     string `json:"version"`
+	DownloadURL string `json:"download_url"`
+	FallbackURL string `json:"fallback_url,omitempty"`
+	SHA256      string `json:"sha256"`
+}
+
+// NodeUpdateStatusPayload reports OTA self-update progress from Node back to Master.
+type NodeUpdateStatusPayload struct {
+	NodeID  uint   `json:"node_id"`
+	Status  string `json:"status"` // downloading, verifying, restarting, failed
+	Message string `json:"message,omitempty"`
+	Version string `json:"version,omitempty"`
 }
 
 // AuthLoginReq is sent by Node when frps receives a Login plugin callback.
@@ -228,6 +250,7 @@ type TunnelSpec struct {
 	NodeVhostHTTPPort  int    `json:"node_vhost_http_port"`
 	NodeVhostHTTPSPort int    `json:"node_vhost_https_port"`
 	NodeSubDomainHost  string `json:"node_subdomain_host"`
+	NodeAutoHTTPS      bool   `json:"node_auto_https"`
 	Protocol           string `json:"protocol"` // tcp, udp, http, https
 	LocalIP            string `json:"local_ip"`
 	LocalPort          int    `json:"local_port"`

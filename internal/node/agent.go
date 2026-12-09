@@ -16,9 +16,10 @@ import (
 	"github.com/gorilla/websocket"
 
 	"mofrp/pkg/protocol"
+	"mofrp/pkg/version"
 )
 
-const NodeVersion = "1.0.0"
+var NodeVersion = version.Version
 
 type Agent struct {
 	MasterURL string
@@ -28,9 +29,10 @@ type Agent struct {
 	bridge *PluginBridge
 	runner *FrpsRunner
 
-	connMu  sync.Mutex
-	conn    *websocket.Conn
-	writeMu sync.Mutex
+	connMu   sync.Mutex
+	conn     *websocket.Conn
+	writeMu  sync.Mutex
+	updating atomic.Bool
 
 	rpcMu   sync.Mutex
 	pending map[string]chan protocol.RPCReply
@@ -54,6 +56,9 @@ func NewAgent(masterURL string, nodeID uint, secret string) (*Agent, error) {
 }
 
 func (a *Agent) Run(ctx context.Context) error {
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+
 	defer func() {
 		a.runner.Close()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -62,24 +67,24 @@ func (a *Agent) Run(ctx context.Context) error {
 	}()
 
 	// Periodic traffic & heartbeat loop
-	go a.metricsLoop(ctx)
+	go a.metricsLoop(runCtx)
 
 	backoff := time.Second
 	for {
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-runCtx.Done():
+			return runCtx.Err()
 		default:
 		}
 
-		err := a.connectAndServe(ctx)
-		if ctx.Err() != nil {
-			return ctx.Err()
+		err := a.connectAndServe(runCtx, runCancel)
+		if runCtx.Err() != nil {
+			return runCtx.Err()
 		}
 		log.Printf("[node] master connection ended: %v (reconnecting in %s)", err, backoff)
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-runCtx.Done():
+			return runCtx.Err()
 		case <-time.After(backoff):
 		}
 		if backoff < 15*time.Second {
@@ -109,7 +114,7 @@ func (a *Agent) buildWSURL() (string, error) {
 	return u.String(), nil
 }
 
-func (a *Agent) connectAndServe(ctx context.Context) error {
+func (a *Agent) connectAndServe(ctx context.Context, requestRestart func()) error {
 	wsURL, err := a.buildWSURL()
 	if err != nil {
 		return err
@@ -134,10 +139,10 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 		a.failAllPending("master connection lost")
 	}()
 
-	log.Printf("[node] connected to master %s as node#%d", a.MasterURL, a.NodeID)
+	log.Printf("[node] connected to master %s as node#%d (ver=%s)", a.MasterURL, a.NodeID, version.Version)
 	_ = a.SendEvent(protocol.TypeNodeHello, protocol.NodeHelloPayload{
 		NodeID:  a.NodeID,
-		Version: NodeVersion,
+		Version: version.Version,
 		OSArch:  runtime.GOOS + "/" + runtime.GOARCH,
 	})
 
@@ -175,6 +180,11 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 			if json.Unmarshal(env.Payload, &p) == nil {
 				log.Printf("[node] kicking proxy %s: %s", p.ProxyName, p.Reason)
 				a.bridge.MarkProxyKicked(p.ProxyName)
+			}
+		case protocol.TypeNodeSelfUpdate:
+			var p protocol.NodeSelfUpdatePayload
+			if json.Unmarshal(env.Payload, &p) == nil {
+				go a.handleSelfUpdate(ctx, p, requestRestart)
 			}
 		}
 	}

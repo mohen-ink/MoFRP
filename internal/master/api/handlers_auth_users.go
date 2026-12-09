@@ -11,6 +11,7 @@ import (
 	"mofrp/internal/master/service"
 	"mofrp/internal/master/store"
 	"mofrp/pkg/crypto"
+	"mofrp/pkg/version"
 )
 
 func (s *Server) handlePublicSettings(c *gin.Context) {
@@ -22,6 +23,7 @@ func (s *Server) handlePublicSettings(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"site_name":         cfg.SiteName,
 		"registration_mode": cfg.RegistrationMode,
+		"version":           version.Version,
 	})
 }
 
@@ -474,6 +476,10 @@ func (s *Server) handleUpdateSettings(c *gin.Context) {
 		DefaultMaxBandwidth   *int   `json:"default_max_bandwidth_mbps"`
 		DefaultTrafficQuotaGB *int64 `json:"default_traffic_quota_gb"`
 		ReservedSubdomains    string `json:"reserved_subdomains"`
+		GitHubRepo            string `json:"github_repo"`
+		GitHubMirror          string `json:"github_mirror"`
+		UseGitHubMirror       *bool  `json:"use_github_mirror"`
+		DownloadBaseURL       *string `json:"download_base_url"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid json"})
@@ -496,6 +502,18 @@ func (s *Server) handleUpdateSettings(c *gin.Context) {
 	}
 	if body.ReservedSubdomains != "" {
 		cfg.ReservedSubdomains = body.ReservedSubdomains
+	}
+	if strings.TrimSpace(body.GitHubRepo) != "" {
+		cfg.GitHubRepo = strings.TrimSpace(body.GitHubRepo)
+	}
+	if strings.TrimSpace(body.GitHubMirror) != "" {
+		cfg.GitHubMirror = strings.TrimSpace(body.GitHubMirror)
+	}
+	if body.UseGitHubMirror != nil {
+		cfg.UseGitHubMirror = *body.UseGitHubMirror
+	}
+	if body.DownloadBaseURL != nil {
+		cfg.DownloadBaseURL = strings.TrimSpace(*body.DownloadBaseURL)
 	}
 	if err := s.Svc.Store.DB.Save(cfg).Error; err != nil {
 		writeServiceError(c, err)

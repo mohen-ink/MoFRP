@@ -26,18 +26,31 @@ const (
 	TunnelRunConnecting = "connecting"
 	TunnelRunStopped    = "stopped"
 	TunnelRunError      = "error"
+
+	CertStatusValid   = "valid"
+	CertStatusIssuing = "issuing"
+	CertStatusError   = "error"
+	CertStatusExpired = "expired"
 )
 
 // SystemSetting stores singleton global configuration (ID = 1).
 type SystemSetting struct {
-	ID                     uint      `gorm:"primaryKey" json:"id"`
-	SiteName               string    `gorm:"size:64;not null;default:MoFRP" json:"site_name"`
-	RegistrationMode       string    `gorm:"size:16;not null;default:closed" json:"registration_mode"` // closed | invite | open
-	DefaultMaxTunnels      int       `gorm:"not null;default:10" json:"default_max_tunnels"`
-	DefaultMaxBandwidth    int       `gorm:"not null;default:20" json:"default_max_bandwidth_mbps"`
-	DefaultTrafficQuotaGB  int64     `gorm:"not null;default:100" json:"default_traffic_quota_gb"`
-	ReservedSubdomains     string    `gorm:"type:text;not null" json:"reserved_subdomains"` // comma separated
-	UpdatedAt              time.Time `json:"updated_at"`
+	ID                    uint      `gorm:"primaryKey" json:"id"`
+	SiteName              string    `gorm:"size:64;not null;default:MoFRP" json:"site_name"`
+	RegistrationMode      string    `gorm:"size:16;not null;default:closed" json:"registration_mode"` // closed | invite | open
+	DefaultMaxTunnels     int       `gorm:"not null;default:10" json:"default_max_tunnels"`
+	DefaultMaxBandwidth   int       `gorm:"not null;default:20" json:"default_max_bandwidth_mbps"`
+	DefaultTrafficQuotaGB int64     `gorm:"not null;default:100" json:"default_traffic_quota_gb"`
+	ReservedSubdomains    string    `gorm:"type:text;not null" json:"reserved_subdomains"` // comma separated
+	JWTSecret             string    `gorm:"size:128" json:"-"`
+	TokenSecret           string    `gorm:"size:128" json:"-"`
+	EncKey                string    `gorm:"size:128" json:"-"`
+	GitHubRepo            string    `gorm:"size:128;not null;default:mohen-ink/MoFRP" json:"github_repo"`
+	GitHubMirror          string    `gorm:"size:255;not null;default:https://ghfast.top/" json:"github_mirror"`
+	UseGitHubMirror       bool      `gorm:"not null;default:true" json:"use_github_mirror"`
+	SyncedVersion         string    `gorm:"size:32" json:"synced_version"`
+	DownloadBaseURL       string    `gorm:"size:255" json:"download_base_url"`
+	UpdatedAt             time.Time `json:"updated_at"`
 }
 
 // User represents a platform account.
@@ -75,6 +88,7 @@ type Node struct {
 	VhostHTTPPort  int        `gorm:"not null" json:"vhost_http_port"`
 	VhostHTTPSPort int        `gorm:"not null" json:"vhost_https_port"`
 	SubDomainHost  string     `gorm:"size:255" json:"subdomain_host"`
+	AutoHTTPS      bool       `gorm:"not null;default:false" json:"auto_https"`
 	AllowPorts     string     `gorm:"size:255;not null;default:10000-20000" json:"allow_ports"`
 	AllowProtocols string     `gorm:"size:64;not null;default:tcp,udp,http,https" json:"allow_protocols"`
 	SecretHash     string     `gorm:"size:128;not null" json:"-"`
@@ -86,6 +100,8 @@ type Node struct {
 	OSArch         string     `gorm:"size:32" json:"os_arch"`
 	ActiveConns    int        `gorm:"not null;default:0" json:"active_conns"`
 	ActiveProxies  int        `gorm:"not null;default:0" json:"active_proxies"`
+	UpdateStatus   string     `gorm:"size:32" json:"update_status"`
+	UpdateMessage  string     `gorm:"size:255" json:"update_message"`
 	LastSeenAt     *time.Time `json:"last_seen_at"`
 	CreatedAt      time.Time  `json:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at"`
@@ -164,4 +180,39 @@ type AuditLog struct {
 	Detail    string    `gorm:"type:text" json:"detail"`
 	IP        string    `gorm:"size:64" json:"ip"`
 	CreatedAt time.Time `gorm:"index" json:"created_at"`
+}
+
+// DNSProvider stores encrypted DNS API credentials (e.g., Cloudflare) for ACME DNS-01 issuance.
+type DNSProvider struct {
+	ID           uint      `gorm:"primaryKey" json:"id"`
+	Name         string    `gorm:"size:64;uniqueIndex;not null" json:"name"`
+	Provider     string    `gorm:"size:32;not null;default:cloudflare" json:"provider"` // cloudflare
+	APITokenEnc  string    `gorm:"type:text;not null" json:"-"`
+	TokenPreview string    `gorm:"size:32" json:"token_preview"`
+	Email        string    `gorm:"size:128;not null" json:"email"`
+	UseStaging   bool      `gorm:"not null;default:false" json:"use_staging"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// Certificate stores a wildcard TLS certificate bound to a node (pushed in-memory to mofrp-node).
+type Certificate struct {
+	ID            uint       `gorm:"primaryKey" json:"id"`
+	NodeID        uint       `gorm:"uniqueIndex;not null" json:"node_id"`
+	ProviderID    *uint      `gorm:"index" json:"provider_id"`
+	Domain        string     `gorm:"size:255;not null" json:"domain"`               // e.g. *.node1.example.com
+	Source        string     `gorm:"size:16;not null;default:acme" json:"source"`   // acme | manual
+	CertPEM       string     `gorm:"type:text" json:"-"`
+	KeyPEMEnc     string     `gorm:"type:text" json:"-"`
+	AccountKeyEnc string     `gorm:"type:text" json:"-"`
+	Fingerprint   string     `gorm:"size:64" json:"fingerprint"`
+	NotAfter      *time.Time `json:"not_after"`
+	Status        string     `gorm:"size:16;not null;default:pending" json:"status"` // valid | issuing | error | expired
+	LastError     string     `gorm:"type:text" json:"last_error"`
+	AutoRenew     bool       `gorm:"not null;default:true" json:"auto_renew"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+
+	Node     *Node        `gorm:"foreignKey:NodeID" json:"node,omitempty"`
+	Provider *DNSProvider `gorm:"foreignKey:ProviderID" json:"provider,omitempty"`
 }
