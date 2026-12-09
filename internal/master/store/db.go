@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -60,6 +61,8 @@ func Open(dsn string) (*Store, error) {
 		}
 	}
 
+	renamedAutoHTTPS := renameLegacyNodeHTTPSColumns(db)
+
 	hasLegacyAutoHTTPS := tableHasColumn(db, "nodes", "auto_http_s") && !tableHasColumn(db, "nodes", "auto_https")
 	hasLegacyHTTPSPort := tableHasColumn(db, "nodes", "vhost_http_s_port") && !tableHasColumn(db, "nodes", "vhost_https_port")
 
@@ -85,6 +88,8 @@ func Open(dsn string) (*Store, error) {
 	}
 	if hasLegacyAutoHTTPS {
 		_ = s.DB.Exec("UPDATE nodes SET auto_https = auto_http_s").Error
+	}
+	if hasLegacyAutoHTTPS || renamedAutoHTTPS {
 		_ = s.DB.Exec(`UPDATE nodes SET auto_https = 1,
 			vhost_https_port = CASE WHEN vhost_https_port <= 0 THEN 443 ELSE vhost_https_port END
 			WHERE EXISTS (SELECT 1 FROM certificates WHERE certificates.node_id = nodes.id AND certificates.status = ?)`, CertStatusValid).Error
@@ -96,6 +101,54 @@ func Open(dsn string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// renameLegacyNodeHTTPSColumns renames columns created by GORM's default naming strategy
+// (AutoHTTPS -> auto_http_s, VhostHTTPSPort -> vhost_http_s_port) so AutoMigrate finds them
+// under their explicit column tags. SQLite rejects adding a NOT NULL column without a default
+// to a table that already contains rows, which used to crash-loop master on boot.
+func renameLegacyNodeHTTPSColumns(db *gorm.DB) (renamedAutoHTTPS bool) {
+	renames := [][2]string{
+		{"vhost_http_s_port", "vhost_https_port"},
+		{"auto_http_s", "auto_https"},
+	}
+	for _, r := range renames {
+		from, to := r[0], r[1]
+		if !tableHasColumn(db, "nodes", from) {
+			continue
+		}
+		if tableHasColumn(db, "nodes", to) {
+			// Partially migrated DB (a failed AutoMigrate already added the new column with its
+			// default): copy legacy values once, then drop the old column so this never runs again
+			// and cannot override later UI changes.
+			copyLegacyNodeColumn(db, from, to)
+			if err := db.Exec(`ALTER TABLE nodes DROP COLUMN "` + from + `"`).Error; err != nil {
+				log.Printf("[store] drop legacy column nodes.%s failed: %v", from, err)
+			}
+			if from == "auto_http_s" {
+				renamedAutoHTTPS = true
+			}
+			continue
+		}
+		if err := db.Exec(`ALTER TABLE nodes RENAME COLUMN "` + from + `" TO "` + to + `"`).Error; err != nil {
+			log.Printf("[store] rename legacy column nodes.%s -> %s failed: %v", from, to, err)
+			continue
+		}
+		if from == "auto_http_s" {
+			renamedAutoHTTPS = true
+		}
+	}
+	return renamedAutoHTTPS
+}
+
+func copyLegacyNodeColumn(db *gorm.DB, from, to string) {
+	query := `UPDATE nodes SET "` + to + `" = "` + from + `" WHERE "` + to + `" = 0 AND "` + from + `" > 0`
+	if from == "auto_http_s" {
+		query = `UPDATE nodes SET "` + to + `" = "` + from + `" WHERE "` + to + `" = 0 AND "` + from + `" = 1`
+	}
+	if err := db.Exec(query).Error; err != nil {
+		log.Printf("[store] copy legacy column nodes.%s -> %s failed: %v", from, to, err)
+	}
 }
 
 func tableHasColumn(db *gorm.DB, table, col string) bool {

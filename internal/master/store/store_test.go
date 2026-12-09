@@ -3,6 +3,9 @@ package store
 import (
 	"path/filepath"
 	"testing"
+
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
 )
 
 func TestPersistedSecretsAcrossRestart(t *testing.T) {
@@ -39,6 +42,141 @@ func TestPersistedSecretsAcrossRestart(t *testing.T) {
 	}
 	if cfg2.JWTSecret != cfg1.JWTSecret || cfg2.TokenSecret != cfg1.TokenSecret || cfg2.EncKey != cfg1.EncKey {
 		t.Fatalf("secrets did not persist across restart")
+	}
+}
+
+// TestMigrateLegacyNodeHTTPSColumns reproduces the v0.1.5 boot crash: older releases
+// stored the HTTPS columns under GORM's mangled names (vhost_http_s_port / auto_http_s),
+// and AutoMigrate could not add `vhost_https_port INTEGER NOT NULL` (no default) to a
+// nodes table that already had rows, failing with "SQL logic error: Cannot add a NOT NULL
+// column with default value NULL" and crash-looping master under systemd.
+func TestMigrateLegacyNodeHTTPSColumns(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-nodes.db")
+
+	raw, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	rawDB, _ := raw.DB()
+	legacyDDL := `CREATE TABLE nodes (
+		id integer PRIMARY KEY AUTOINCREMENT,
+		name text NOT NULL,
+		host text NOT NULL,
+		bind_port integer NOT NULL DEFAULT 7000,
+		vhost_http_port integer NOT NULL,
+		vhost_http_s_port integer NOT NULL,
+		auto_http_s numeric NOT NULL DEFAULT false,
+		secret_hash text NOT NULL,
+		shared_token text NOT NULL
+	);
+	INSERT INTO nodes (name, host, vhost_http_port, vhost_http_s_port, auto_http_s, secret_hash, shared_token)
+	VALUES ('legacy-node', '1.2.3.4', 80, 8443, 1, 'h', 't');`
+	if err := raw.Exec(legacyDDL).Error; err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("create legacy nodes table: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw sqlite: %v", err)
+	}
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open legacy nodes db: %v", err)
+	}
+	sqlDB, _ := st.DB.DB()
+	defer sqlDB.Close()
+
+	var node Node
+	if err := st.DB.First(&node, 1).Error; err != nil {
+		t.Fatalf("load legacy node: %v", err)
+	}
+	if node.Name != "legacy-node" {
+		t.Fatalf("legacy node lost during migration: %+v", node)
+	}
+	if node.VhostHTTPSPort != 8443 {
+		t.Fatalf("expected vhost_https_port=8443 migrated from vhost_http_s_port, got %d", node.VhostHTTPSPort)
+	}
+	if !node.AutoHTTPS {
+		t.Fatalf("expected auto_https=true migrated from auto_http_s")
+	}
+	if !tableHasColumn(st.DB, "nodes", "vhost_https_port") || !tableHasColumn(st.DB, "nodes", "auto_https") {
+		t.Fatalf("expected vhost_https_port and auto_https columns to exist after migration")
+	}
+}
+
+// TestMigratePartiallyMigratedNodeColumns covers the state left behind by the failed v0.1.5
+// boot: AutoMigrate already added `auto_https` (it has a default) before dying on
+// `vhost_https_port`, so both the legacy and the new columns exist. Values must be copied
+// once and the legacy columns retired.
+func TestMigratePartiallyMigratedNodeColumns(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "partial-nodes.db")
+
+	raw, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	rawDB, _ := raw.DB()
+	legacyDDL := `CREATE TABLE nodes (
+		id integer PRIMARY KEY AUTOINCREMENT,
+		name text NOT NULL,
+		host text NOT NULL,
+		bind_port integer NOT NULL DEFAULT 7000,
+		vhost_http_port integer NOT NULL,
+		vhost_https_port integer NOT NULL DEFAULT 0,
+		vhost_http_s_port integer NOT NULL,
+		auto_https numeric NOT NULL DEFAULT false,
+		auto_http_s numeric NOT NULL DEFAULT false,
+		secret_hash text NOT NULL,
+		shared_token text NOT NULL
+	);
+	INSERT INTO nodes (name, host, vhost_http_port, vhost_https_port, vhost_http_s_port, auto_https, auto_http_s, secret_hash, shared_token)
+	VALUES ('partial-node', '1.2.3.4', 80, 0, 8443, 0, 1, 'h', 't');`
+	if err := raw.Exec(legacyDDL).Error; err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("create partially migrated nodes table: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw sqlite: %v", err)
+	}
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open partially migrated db: %v", err)
+	}
+	sqlDB, _ := st.DB.DB()
+	defer sqlDB.Close()
+
+	var node Node
+	if err := st.DB.First(&node, 1).Error; err != nil {
+		t.Fatalf("load node: %v", err)
+	}
+	if node.VhostHTTPSPort != 8443 {
+		t.Fatalf("expected vhost_https_port=8443 copied from vhost_http_s_port, got %d", node.VhostHTTPSPort)
+	}
+	if !node.AutoHTTPS {
+		t.Fatalf("expected auto_https=true copied from auto_http_s")
+	}
+	if tableHasColumn(st.DB, "nodes", "vhost_http_s_port") || tableHasColumn(st.DB, "nodes", "auto_http_s") {
+		t.Fatalf("legacy columns should be retired after migration")
+	}
+
+	// Re-opening must be a no-op for the copied values, so later UI changes stick.
+	if err := st.DB.Model(&Node{}).Where("id = ?", node.ID).Update("auto_https", false).Error; err != nil {
+		t.Fatalf("toggle auto_https: %v", err)
+	}
+	_ = sqlDB.Close()
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("re-open after migration: %v", err)
+	}
+	sqlDB2, _ := st2.DB.DB()
+	defer sqlDB2.Close()
+	var re Node
+	if err := st2.DB.First(&re, node.ID).Error; err != nil {
+		t.Fatalf("reload node: %v", err)
+	}
+	if re.AutoHTTPS {
+		t.Fatalf("auto_https toggle was overwritten on the next boot")
 	}
 }
 
