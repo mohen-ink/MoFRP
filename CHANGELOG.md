@@ -2,6 +2,17 @@
 
 All notable changes to **MoFRP** will be documented in this file.
 
+## [v0.1.3] - 2026-12-09
+
+### 新增
+- **客户端在线自更新（桌面端 + 无头 CLI）**：与 Master 一致直接对接 GitHub Releases（支持 API + 重定向回退、自定义 GitHub 加速源开关与地址、可选 `http/https/socks5/socks5h` 更新代理及 `SHA256SUMS` 完整性校验）。
+  - **Windows 桌面客户端**：登录页与主界面右上角新增版本与更新入口，启动时后台静默检测新版本；弹窗内可配置加速源/代理、查看更新日志、实时展示下载进度，校验通过后自动关闭 sidecar 解除文件占用并启动新版 NSIS 安装程序。
+  - **无头 CLI 客户端**：新增 `mofrp-client update`（支持 `--check`、`--tag`、`--mirror`、`--direct`、`--proxy`）和 `mofrp-client version` 子命令，支持 Linux 原子替换与 Windows 重命名旧 `.exe` 安全自更新。
+
+### 修复
+- **隧道状态一直显示「连接中」**：修复 `internal/client/pool.go` 查询 `frp v0.72` 代理状态时错误拼接 `userKey.` 前缀导致永远返回 `not found`（从而吞掉真实 `running` 状态与启动报错、并持续覆写 Master 状态）的问题。
+- **节点断线重连复用已失效的一次性 `conn_token`**：为 `frp/client.Service` 注入自定义 `ConnectorCreator`，每次断线重连前自动向 Master 申请全新的一次性连接令牌并记录建连失败状态；同时缩短客户端状态上报周期至 2 秒并将隧道运行/异常切换记录到实时运行日志。
+
 ## [v0.1.2] - 2026-12-09
 
 ### 新增
