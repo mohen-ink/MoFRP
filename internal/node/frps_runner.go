@@ -21,9 +21,10 @@ type trafficBaseline struct {
 }
 
 // FrpsRunner manages the in-memory lifecycle of frp/server.Service, optional in-memory Auto-HTTPS proxy,
-// and incremental metrics collection.
+// HTTP->HTTPS front proxy, and incremental metrics collection.
 type FrpsRunner struct {
 	bridge     *PluginBridge
+	httpFront  *HTTPFrontProxy
 	httpsProxy *HTTPSProxy
 
 	mu               sync.Mutex
@@ -39,10 +40,15 @@ type FrpsRunner struct {
 func NewFrpsRunner(bridge *PluginBridge) *FrpsRunner {
 	return &FrpsRunner{
 		bridge:     bridge,
+		httpFront:  NewHTTPFrontProxy(),
 		httpsProxy: NewHTTPSProxy(),
 		baselines:  make(map[string]trafficBaseline),
 		frpsStatus: "stopped",
 	}
+}
+
+func (r *FrpsRunner) SetHTTPSRedirectHosts(hosts []string, vhostHTTPSPort int) {
+	r.httpFront.SetHTTPSRedirectHosts(hosts, vhostHTTPSPort)
 }
 
 func (r *FrpsRunner) HealthStatus() (string, string) {
@@ -61,8 +67,19 @@ func (r *FrpsRunner) ApplyConfig(cfg protocol.NodeConfigPayload) error {
 	defer r.mu.Unlock()
 
 	wantAutoHTTPS := cfg.AutoHTTPS && cfg.VhostHTTPSPort > 0 && cfg.TLSCertPEM != "" && cfg.TLSKeyPEM != ""
+	r.httpFront.SetHTTPSPort(cfg.VhostHTTPSPort)
 
 	if r.svr != nil && r.configHash == cfg.ConfigHash {
+		if cfg.VhostHTTPPort > 0 && r.internalHTTPPort > 0 {
+			if err := r.httpFront.StartOrUpdate(fmt.Sprintf(":%d", cfg.VhostHTTPPort), r.internalHTTPPort); err != nil {
+				log.Printf("[node] update HTTP front proxy failed: %v", err)
+				r.frpsStatus = "error"
+				r.frpsError = fmt.Sprintf("HTTP 端口 %d 启动失败: %v", cfg.VhostHTTPPort, err)
+				return err
+			}
+		} else {
+			r.httpFront.Close()
+		}
 		if wantAutoHTTPS {
 			if err := r.httpsProxy.StartOrUpdate(fmt.Sprintf(":%d", cfg.VhostHTTPSPort), r.internalHTTPPort, cfg.TLSCertPEM, cfg.TLSKeyPEM, cfg.CertFingerprint); err != nil {
 				log.Printf("[node] update Auto-HTTPS proxy failed: %v", err)
@@ -86,6 +103,7 @@ func (r *FrpsRunner) ApplyConfig(cfg protocol.NodeConfigPayload) error {
 	}
 
 	// Stop previous instance if reloading
+	r.httpFront.Close()
 	r.httpsProxy.Close()
 	if r.svr != nil {
 		log.Printf("[node] config hash changed (%s -> %s), reloading in-memory frp/server...", r.configHash, cfg.ConfigHash)
@@ -101,26 +119,24 @@ func (r *FrpsRunner) ApplyConfig(cfg protocol.NodeConfigPayload) error {
 		return fail(fmt.Errorf("invalid allow_ports %q: %w", cfg.AllowPorts, err))
 	}
 
-	frpsHTTPPort := cfg.VhostHTTPPort
-	frpsHTTPSPort := cfg.VhostHTTPSPort
-	autoHTTPSPort := 0
-	if wantAutoHTTPS {
-		// Node's in-memory HTTPSProxy takes over VhostHTTPSPort and forwards decrypted HTTP to frps VhostHTTPPort.
-		autoHTTPSPort = cfg.VhostHTTPSPort
-		frpsHTTPSPort = 0
-		if frpsHTTPPort == 0 {
-			p, err := pickFreeLocalPort()
-			if err != nil {
-				return fail(fmt.Errorf("pick internal http port for auto-https: %w", err))
-			}
-			frpsHTTPPort = p
-		}
+	// Pre-check all external listening ports BEFORE opening frps/proxy listeners so a port conflict
+	// (e.g. nginx occupying :80) never leaks an orphaned :7000 listener.
+	if err := precheckBindPorts("0.0.0.0", cfg.BindPort, cfg.VhostHTTPPort, cfg.VhostHTTPSPort); err != nil {
+		return fail(err)
 	}
 
-	// Pre-check all configured listening ports BEFORE calling frp/server.NewService so a conflict
-	// (e.g. nginx occupying :80) never leaks an orphaned :7000 listener inside frps.
-	if err := precheckBindPorts("0.0.0.0", cfg.BindPort, frpsHTTPPort, frpsHTTPSPort, autoHTTPSPort); err != nil {
-		return fail(err)
+	frpsHTTPPort := 0
+	if cfg.VhostHTTPPort > 0 || wantAutoHTTPS {
+		p, err := pickFreeLocalPort()
+		if err != nil {
+			return fail(fmt.Errorf("pick internal http port: %w", err))
+		}
+		frpsHTTPPort = p
+	}
+	frpsHTTPSPort := cfg.VhostHTTPSPort
+	if wantAutoHTTPS {
+		// Node's in-memory HTTPSProxy takes over VhostHTTPSPort and forwards decrypted HTTP to frpsHTTPPort.
+		frpsHTTPSPort = 0
 	}
 
 	detailedErr := true
@@ -167,6 +183,12 @@ func (r *FrpsRunner) ApplyConfig(cfg protocol.NodeConfigPayload) error {
 		log.Printf("[node] in-memory frp/server exited")
 	}()
 
+	if cfg.VhostHTTPPort > 0 {
+		if err := r.httpFront.StartOrUpdate(fmt.Sprintf(":%d", cfg.VhostHTTPPort), frpsHTTPPort); err != nil {
+			log.Printf("[node] start HTTP front proxy failed: %v", err)
+			return fail(fmt.Errorf("HTTP 端口 %d 启动失败: %w", cfg.VhostHTTPPort, err))
+		}
+	}
 	if wantAutoHTTPS {
 		if err := r.httpsProxy.StartOrUpdate(fmt.Sprintf(":%d", cfg.VhostHTTPSPort), frpsHTTPPort, cfg.TLSCertPEM, cfg.TLSKeyPEM, cfg.CertFingerprint); err != nil {
 			log.Printf("[node] start Auto-HTTPS proxy failed: %v", err)
@@ -262,6 +284,7 @@ func (r *FrpsRunner) CollectTrafficDeltas() ([]protocol.ProxyTrafficDelta, int, 
 func (r *FrpsRunner) Close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.httpFront.Close()
 	r.httpsProxy.Close()
 	if r.cancel != nil {
 		r.cancel()

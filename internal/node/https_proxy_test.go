@@ -121,3 +121,65 @@ func TestHTTPSProxyForwardAndHotSwapCert(t *testing.T) {
 		t.Fatalf("expected hot-swapped peer CN cert-v2, got %q", cn2)
 	}
 }
+
+func TestHTTPFrontProxyRedirectAndForward(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "ok host=%s path=%s", r.Host, r.URL.RequestURI())
+	}))
+	defer backend.Close()
+	backendPort := backend.Listener.Addr().(*net.TCPAddr).Port
+
+	front := NewHTTPFrontProxy()
+	defer front.Close()
+	front.SetHTTPSRedirectHosts([]string{"secure.localtest.me"}, 443)
+	if err := front.StartOrUpdate("127.0.0.1:0", backendPort); err != nil {
+		t.Fatalf("StartOrUpdate front proxy: %v", err)
+	}
+	addr := front.Addr()
+
+	noRedirect := &http.Client{
+		Timeout: 3 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// 1. HTTPS tunnel host visited via HTTP -> 301 redirect to https://
+	req1, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/hello?k=1", nil)
+	req1.Host = "secure.localtest.me:80"
+	resp1, err := noRedirect.Do(req1)
+	if err != nil {
+		t.Fatalf("do req1: %v", err)
+	}
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusMovedPermanently {
+		t.Fatalf("expected 301 redirect for https tunnel host, got %d", resp1.StatusCode)
+	}
+	if loc := resp1.Header.Get("Location"); loc != "https://secure.localtest.me/hello?k=1" {
+		t.Fatalf("unexpected Location header: %q", loc)
+	}
+
+	// 2. Non-443 HTTPS port included in redirect Location
+	front.SetHTTPSPort(8443)
+	resp1b, err := noRedirect.Do(req1)
+	if err != nil {
+		t.Fatalf("do req1b: %v", err)
+	}
+	_ = resp1b.Body.Close()
+	if loc := resp1b.Header.Get("Location"); loc != "https://secure.localtest.me:8443/hello?k=1" {
+		t.Fatalf("expected :8443 in Location header, got %q", loc)
+	}
+
+	// 3. Regular HTTP tunnel host proxies straight to backend
+	req2, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/app?x=2", nil)
+	req2.Host = "plain.localtest.me"
+	resp2, err := noRedirect.Do(req2)
+	if err != nil {
+		t.Fatalf("do req2: %v", err)
+	}
+	b2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || string(b2) != "ok host=plain.localtest.me path=/app?x=2" {
+		t.Fatalf("unexpected plain proxy response: status=%d body=%q", resp2.StatusCode, string(b2))
+	}
+}

@@ -35,12 +35,15 @@ export function formatTunnelEndpoint(tunnel: Tunnel, nodeOverride?: Node): strin
   }
   const host = node.subdomain_host ? `${tunnel.subdomain}.${node.subdomain_host}` : tunnel.subdomain;
   if (tunnel.protocol === 'http') {
+    if (node.vhost_http_port > 0) {
+      const portSuffix = node.vhost_http_port !== 80 ? `:${node.vhost_http_port}` : '';
+      return `http://${host}${portSuffix}`;
+    }
     if (node.auto_https && node.vhost_https_port > 0) {
       const httpsSuffix = node.vhost_https_port !== 443 ? `:${node.vhost_https_port}` : '';
       return `https://${host}${httpsSuffix}`;
     }
-    const portSuffix = node.vhost_http_port && node.vhost_http_port !== 80 ? `:${node.vhost_http_port}` : '';
-    return `http://${host}${portSuffix}`;
+    return `http://${host}`;
   }
   const portSuffix = node.vhost_https_port && node.vhost_https_port !== 443 ? `:${node.vhost_https_port}` : '';
   return `https://${host}${portSuffix}`;

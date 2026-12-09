@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Plus, Pencil, Trash2, RefreshCw } from 'lucide-react';
+import { Plus, Pencil, Trash2, RefreshCw, CheckCircle2, AlertCircle, AlertTriangle } from 'lucide-react';
 import {
   formatBytes,
   formatTunnelEndpoint,
   type Node,
   type Tunnel,
+  type TunnelCheckResult,
   type TunnelPayload,
   type TunnelProtocol,
 } from '@mofrp/shared';
@@ -31,6 +32,8 @@ export function TunnelsPage() {
   const [editing, setEditing] = useState<Tunnel | null>(null);
   const [err, setErr] = useState('');
   const [saving, setSaving] = useState(false);
+  const [checkRes, setCheckRes] = useState<TunnelCheckResult | null>(null);
+  const [checkingTarget, setCheckingTarget] = useState(false);
 
   const [form, setForm] = useState<TunnelPayload>({
     node_id: 0,
@@ -64,6 +67,7 @@ export function TunnelsPage() {
   const openCreate = () => {
     setEditing(null);
     setErr('');
+    setCheckRes(null);
     setForm({
       node_id: nodes[0]?.id || 0,
       name: '',
@@ -81,6 +85,7 @@ export function TunnelsPage() {
   const openEdit = (t: Tunnel) => {
     setEditing(t);
     setErr('');
+    setCheckRes(null);
     setForm({
       node_id: t.node_id,
       name: t.name,
@@ -95,8 +100,53 @@ export function TunnelsPage() {
     setModalOpen(true);
   };
 
+  // Debounced live validation whenever node, protocol, remote_port, or subdomain changes
+  useEffect(() => {
+    if (!modalOpen || !form.node_id) {
+      setCheckRes(null);
+      return;
+    }
+    let cancelled = false;
+    setCheckingTarget(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await api.checkTunnelTarget({
+          node_id: Number(form.node_id),
+          protocol: form.protocol,
+          remote_port: Number(form.remote_port) || 0,
+          subdomain: form.subdomain,
+          exclude_id: editing?.id,
+        });
+        if (!cancelled) {
+          setCheckRes(res);
+        }
+      } catch (e: any) {
+        if (!cancelled) {
+          setCheckRes({
+            valid: false,
+            message: e?.message || '校验请求失败',
+            auto_https: false,
+          });
+        }
+      } finally {
+        if (!cancelled) {
+          setCheckingTarget(false);
+        }
+      }
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [modalOpen, api, form.node_id, form.protocol, form.remote_port, form.subdomain, editing?.id]);
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (checkRes && !checkRes.valid) {
+      setErr(checkRes.message);
+      return;
+    }
     setErr('');
     setSaving(true);
     try {
@@ -324,7 +374,7 @@ export function TunnelsPage() {
             />
           ) : (
             <Input
-              label="泛子域名前缀"
+              label="泛子域名前缀（HTTP 与 HTTPS 共用，仅允许出现一次）"
               value={form.subdomain}
               onChange={(e) => setForm({ ...form, subdomain: e.target.value.toLowerCase() })}
               placeholder="如 demo-app"
@@ -332,10 +382,41 @@ export function TunnelsPage() {
               required
               hint={
                 selectedNode?.subdomain_host
-                  ? `完整访问域名：${form.subdomain || '<prefix>'}.${selectedNode.subdomain_host}`
+                  ? `完整访问域名：${form.subdomain || '<prefix>'}.${selectedNode.subdomain_host}${
+                      form.protocol === 'https' ? '（HTTP 将自动重定向至 HTTPS）' : ''
+                    }`
                   : '警告：所选节点尚未配置泛域名根'
               }
             />
+          )}
+
+          {(checkingTarget || checkRes) && (
+            <div
+              className={`px-3 py-2 rounded-lg text-xs border space-y-1 ${
+                checkingTarget
+                  ? 'bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-[var(--border-subtle)]'
+                  : checkRes?.valid
+                  ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok)] border-[var(--status-ok)]/30'
+                  : 'bg-[var(--status-err-bg)] text-[var(--status-err)] border-[var(--status-err)]/30'
+              }`}
+            >
+              <div className="flex items-start gap-1.5">
+                {checkingTarget ? (
+                  <RefreshCw className="w-3.5 h-3.5 shrink-0 mt-0.5 animate-spin" />
+                ) : checkRes?.valid ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                )}
+                <span>{checkingTarget ? '正在校验端口 / 域名前缀有效性...' : checkRes?.message}</span>
+              </div>
+              {!checkingTarget && checkRes?.warning && (
+                <div className="flex items-start gap-1.5 text-[11px] text-[var(--status-warn)] bg-[var(--status-warn-bg)] px-2 py-1.5 rounded mt-1">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>{checkRes.warning}</span>
+                </div>
+              )}
+            </div>
           )}
 
           <Input
@@ -357,7 +438,10 @@ export function TunnelsPage() {
             <Button type="button" variant="secondary" onClick={() => setModalOpen(false)}>
               取消
             </Button>
-            <Button type="submit" disabled={saving}>
+            <Button
+              type="submit"
+              disabled={saving || checkingTarget || (checkRes !== null && !checkRes.valid)}
+            >
               {saving ? '保存中...' : '保存并热更新'}
             </Button>
           </div>

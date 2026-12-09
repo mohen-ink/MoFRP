@@ -74,6 +74,7 @@ func (s *Server) Engine() *gin.Engine {
 
 		// Tunnels
 		authed.GET("/tunnels", s.handleListTunnels)
+		authed.GET("/tunnels/check", s.handleCheckTunnelTarget)
 		authed.POST("/tunnels", s.handleCreateTunnel)
 		authed.PUT("/tunnels/:id", s.handleUpdateTunnel)
 		authed.POST("/tunnels/:id/toggle", s.handleToggleTunnel)

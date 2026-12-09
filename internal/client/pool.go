@@ -438,11 +438,22 @@ func buildProxyConfigurers(tunnels []protocol.TunnelSpec) ([]v1.ProxyConfigurer,
 				},
 			}
 		case "https":
-			cfg = &v1.HTTPSProxyConfig{
-				ProxyBaseConfig: base,
-				DomainConfig: v1.DomainConfig{
-					SubDomain: t.SubDomain,
-				},
+			if t.NodeAutoHTTPS {
+				// Node terminates TLS in-memory on VhostHTTPSPort and proxies decrypted HTTP to frps VhostHTTPPort.
+				base.Type = "http"
+				cfg = &v1.HTTPProxyConfig{
+					ProxyBaseConfig: base,
+					DomainConfig: v1.DomainConfig{
+						SubDomain: t.SubDomain,
+					},
+				}
+			} else {
+				cfg = &v1.HTTPSProxyConfig{
+					ProxyBaseConfig: base,
+					DomainConfig: v1.DomainConfig{
+						SubDomain: t.SubDomain,
+					},
+				}
 			}
 		default:
 			return nil, fmt.Errorf("unsupported protocol: %s", t.Protocol)

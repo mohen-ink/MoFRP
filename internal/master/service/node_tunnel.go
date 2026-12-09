@@ -134,6 +134,8 @@ func (s *MasterService) UpdateNode(actorID uint, actorName string, nodeID uint, 
 		return nil, err
 	}
 	_ = s.PushNodeConfig(node.ID)
+	_ = s.PushNodeHTTPSHosts(node.ID)
+	s.resyncClientsForNode(node.ID)
 	s.Store.AddAudit(actorID, actorName, "node.update", node.Name, fmt.Sprintf("bind=%d allow=%s", node.BindPort, node.AllowPorts), ip)
 	return &node, nil
 }
@@ -184,6 +186,36 @@ func (s *MasterService) PushNodeConfig(nodeID uint) error {
 		}
 	}
 	return s.Hub.SendToNode(node.ID, protocol.TypeNodeConfigPush, payload)
+}
+
+// PushNodeHTTPSHosts pushes the list of active HTTPS tunnel hostnames on nodeID
+// so the node HTTP front proxy can redirect http:// -> https:// requests immediately.
+func (s *MasterService) PushNodeHTTPSHosts(nodeID uint) error {
+	if !s.Hub.IsNodeOnline(nodeID) {
+		return nil
+	}
+	var node store.Node
+	if err := s.Store.DB.First(&node, nodeID).Error; err != nil {
+		return err
+	}
+	hosts := make([]string, 0)
+	if strings.TrimSpace(node.SubDomainHost) != "" {
+		var subs []string
+		s.Store.DB.Model(&store.Tunnel{}).
+			Where("node_id = ? AND protocol = ? AND enabled = ? AND sub_domain != ''", node.ID, "https", true).
+			Pluck("sub_domain", &subs)
+		root := strings.ToLower(strings.TrimSpace(node.SubDomainHost))
+		for _, sub := range subs {
+			sub = strings.ToLower(strings.TrimSpace(sub))
+			if sub != "" {
+				hosts = append(hosts, sub+"."+root)
+			}
+		}
+	}
+	return s.Hub.SendToNode(node.ID, protocol.TypeNodeHTTPSHosts, protocol.NodeHTTPSHostsPayload{
+		VhostHTTPSPort: node.VhostHTTPSPort,
+		Hosts:          hosts,
+	})
 }
 
 func (s *MasterService) UserCanAccessNode(user *store.User, node *store.Node) bool {
@@ -280,6 +312,9 @@ func (s *MasterService) CreateTunnel(actor *store.User, in TunnelInput, ip strin
 	if !nodeAllowsProtocol(&node, in.Protocol) {
 		return nil, fmt.Errorf("%w: node %q does not allow protocol %s", ErrBadRequest, node.Name, in.Protocol)
 	}
+	if err := validateNodeWebPorts(&node, in.Protocol); err != nil {
+		return nil, err
+	}
 
 	// Validate remote_port or wildcard subdomain
 	if in.Protocol == "tcp" || in.Protocol == "udp" {
@@ -334,6 +369,7 @@ func (s *MasterService) CreateTunnel(actor *store.User, in TunnelInput, ip strin
 	}
 
 	s.SyncUserTunnels(owner.ID)
+	_ = s.PushNodeHTTPSHosts(tunnel.NodeID)
 	s.Store.AddAudit(actor.ID, actor.Username, "tunnel.create", tunnel.ProxyName,
 		fmt.Sprintf("%s %s:%d -> node#%d port=%d sub=%s", tunnel.Protocol, tunnel.LocalIP, tunnel.LocalPort, tunnel.NodeID, tunnel.RemotePort, tunnel.SubDomain), ip)
 	return &tunnel, nil
@@ -349,6 +385,9 @@ func (s *MasterService) UpdateTunnel(actor *store.User, tunnelID uint, in Tunnel
 	}
 
 	oldNodeID := tunnel.NodeID
+	oldProto := tunnel.Protocol
+	oldRemotePort := tunnel.RemotePort
+	oldSubDomain := tunnel.SubDomain
 
 	if strings.TrimSpace(in.Name) != "" {
 		tunnel.Name = strings.TrimSpace(in.Name)
@@ -384,6 +423,9 @@ func (s *MasterService) UpdateTunnel(actor *store.User, tunnelID uint, in Tunnel
 	}
 	if !nodeAllowsProtocol(&node, tunnel.Protocol) {
 		return nil, fmt.Errorf("%w: node does not allow protocol %s", ErrBadRequest, tunnel.Protocol)
+	}
+	if err := validateNodeWebPorts(&node, tunnel.Protocol); err != nil {
+		return nil, err
 	}
 
 	if tunnel.Protocol == "tcp" || tunnel.Protocol == "udp" {
@@ -424,10 +466,14 @@ func (s *MasterService) UpdateTunnel(actor *store.User, tunnelID uint, in Tunnel
 		return nil, err
 	}
 
-	if !tunnel.Enabled || oldNodeID != tunnel.NodeID {
+	if !tunnel.Enabled || oldNodeID != tunnel.NodeID || oldProto != tunnel.Protocol || oldRemotePort != tunnel.RemotePort || oldSubDomain != tunnel.SubDomain {
 		s.kickUserTunnelProxy(tunnel.UserID, oldNodeID, tunnel.ProxyName, "tunnel updated or disabled")
 	}
 	s.SyncUserTunnels(tunnel.UserID)
+	if oldNodeID != tunnel.NodeID {
+		_ = s.PushNodeHTTPSHosts(oldNodeID)
+	}
+	_ = s.PushNodeHTTPSHosts(tunnel.NodeID)
 	s.Store.AddAudit(actor.ID, actor.Username, "tunnel.update", tunnel.ProxyName,
 		fmt.Sprintf("enabled=%v node#%d port=%d sub=%s", tunnel.Enabled, tunnel.NodeID, tunnel.RemotePort, tunnel.SubDomain), ip)
 	return &tunnel, nil
@@ -446,6 +492,7 @@ func (s *MasterService) DeleteTunnel(actor *store.User, tunnelID uint, ip string
 	}
 	s.kickUserTunnelProxy(tunnel.UserID, tunnel.NodeID, tunnel.ProxyName, "tunnel deleted")
 	s.SyncUserTunnels(tunnel.UserID)
+	_ = s.PushNodeHTTPSHosts(tunnel.NodeID)
 	s.Store.AddAudit(actor.ID, actor.Username, "tunnel.delete", tunnel.ProxyName, tunnel.Name, ip)
 	return nil
 }
@@ -528,6 +575,161 @@ func (s *MasterService) SyncClientTunnels(clientID uint) error {
 	})
 }
 
+type TunnelCheckInput struct {
+	NodeID     uint
+	Protocol   string
+	RemotePort int
+	SubDomain  string
+	ExcludeID  uint
+}
+
+type TunnelCheckResult struct {
+	Valid         bool   `json:"valid"`
+	Message       string `json:"message"`
+	Warning       string `json:"warning,omitempty"`
+	AllocatedPort int    `json:"allocated_port,omitempty"`
+	Endpoint      string `json:"endpoint,omitempty"`
+	AutoHTTPS     bool   `json:"auto_https"`
+}
+
+// CheckTunnelTarget performs live validation of a tunnel's node, protocol, remote port, or subdomain prefix
+// without creating or modifying any database records.
+func (s *MasterService) CheckTunnelTarget(actor *store.User, in TunnelCheckInput) (*TunnelCheckResult, error) {
+	if in.NodeID == 0 {
+		return &TunnelCheckResult{Valid: false, Message: "请选择目标节点"}, nil
+	}
+	var node store.Node
+	if err := s.Store.DB.First(&node, in.NodeID).Error; err != nil {
+		return nil, ErrNotFound
+	}
+	if !s.UserCanAccessNode(actor, &node) {
+		return nil, ErrForbidden
+	}
+
+	proto := strings.ToLower(strings.TrimSpace(in.Protocol))
+	if !supportedProtocols[proto] {
+		return &TunnelCheckResult{Valid: false, Message: "不支持的协议类型"}, nil
+	}
+	if !nodeAllowsProtocol(&node, proto) {
+		return &TunnelCheckResult{
+			Valid:   false,
+			Message: fmt.Sprintf("节点 %q 不允许协议 %s", node.Name, strings.ToUpper(proto)),
+		}, nil
+	}
+
+	if proto == "tcp" || proto == "udp" {
+		if in.RemotePort < 0 || in.RemotePort > 65535 {
+			return &TunnelCheckResult{
+				Valid:     false,
+				Message:   "远程端口必须为 0–65535（0 表示自动分配）",
+				AutoHTTPS: node.AutoHTTPS,
+			}, nil
+		}
+		port, err := s.validateOrAllocatePort(&node, in.RemotePort, in.ExcludeID)
+		if err != nil {
+			return &TunnelCheckResult{
+				Valid:     false,
+				Message:   stripErrPrefix(err),
+				AutoHTTPS: node.AutoHTTPS,
+			}, nil
+		}
+		ep := fmt.Sprintf("%s:%d", node.Host, port)
+		msg := fmt.Sprintf("端口 %d 可用 (%s)", port, ep)
+		if in.RemotePort == 0 {
+			msg = fmt.Sprintf("将自动分配可用端口 %d (%s)", port, ep)
+		}
+		return &TunnelCheckResult{
+			Valid:         true,
+			Message:       msg,
+			AllocatedPort: port,
+			Endpoint:      ep,
+			AutoHTTPS:     node.AutoHTTPS,
+		}, nil
+	}
+
+	if err := validateNodeWebPorts(&node, proto); err != nil {
+		return &TunnelCheckResult{
+			Valid:     false,
+			Message:   stripErrPrefix(err),
+			AutoHTTPS: node.AutoHTTPS,
+		}, nil
+	}
+	sub := strings.ToLower(strings.TrimSpace(in.SubDomain))
+	if sub == "" {
+		return &TunnelCheckResult{
+			Valid:     false,
+			Message:   "请输入泛子域名前缀",
+			AutoHTTPS: node.AutoHTTPS,
+		}, nil
+	}
+	if err := s.validateSubdomain(&node, sub, in.ExcludeID); err != nil {
+		return &TunnelCheckResult{
+			Valid:     false,
+			Message:   stripErrPrefix(err),
+			AutoHTTPS: node.AutoHTTPS,
+		}, nil
+	}
+
+	host := sub + "." + strings.ToLower(strings.TrimSpace(node.SubDomainHost))
+	res := &TunnelCheckResult{
+		Valid:     true,
+		AutoHTTPS: node.AutoHTTPS,
+	}
+	if proto == "http" {
+		portSuffix := ""
+		if node.VhostHTTPPort > 0 && node.VhostHTTPPort != 80 {
+			portSuffix = fmt.Sprintf(":%d", node.VhostHTTPPort)
+		}
+		if node.VhostHTTPPort > 0 {
+			res.Endpoint = "http://" + host + portSuffix
+			res.Message = fmt.Sprintf("前缀 %q 可用：%s", sub, res.Endpoint)
+			if node.AutoHTTPS && node.VhostHTTPSPort > 0 {
+				res.Message += "（已启用 Auto-HTTPS，亦支持 https 访问）"
+			}
+		} else {
+			httpsSuffix := ""
+			if node.VhostHTTPSPort > 0 && node.VhostHTTPSPort != 443 {
+				httpsSuffix = fmt.Sprintf(":%d", node.VhostHTTPSPort)
+			}
+			res.Endpoint = "https://" + host + httpsSuffix
+			res.Message = fmt.Sprintf("前缀 %q 可用：%s", sub, res.Endpoint)
+		}
+	} else {
+		portSuffix := ""
+		if node.VhostHTTPSPort > 0 && node.VhostHTTPSPort != 443 {
+			portSuffix = fmt.Sprintf(":%d", node.VhostHTTPSPort)
+		}
+		res.Endpoint = "https://" + host + portSuffix
+		if node.AutoHTTPS {
+			res.Message = fmt.Sprintf("前缀 %q 可用：%s（由节点 Auto-HTTPS 终结 TLS，HTTP 自动重定向至 HTTPS）", sub, res.Endpoint)
+		} else {
+			res.Message = fmt.Sprintf("前缀 %q 可用：%s（HTTP 将重定向至 HTTPS）", sub, res.Endpoint)
+			res.Warning = "该节点未启用 Auto-HTTPS 泛域名证书，将采用 TLS SNI 透传——要求本地目标端口自身支持 HTTPS，否则浏览器访问将报错 ERR_SSL_PROTOCOL_ERROR；普通 HTTP 服务请先在「泛域名证书」配置证书或改用 HTTP。"
+		}
+	}
+	return res, nil
+}
+
+func validateNodeWebPorts(node *store.Node, proto string) error {
+	if proto == "https" && node.VhostHTTPSPort <= 0 {
+		return fmt.Errorf("%w: 节点 %q 未开启 HTTPS 端口 (vhost_https_port=0)", ErrBadRequest, node.Name)
+	}
+	if proto == "http" && node.VhostHTTPPort <= 0 && !node.AutoHTTPS {
+		return fmt.Errorf("%w: 节点 %q 未开启 HTTP 端口 (vhost_http_port=0)", ErrBadRequest, node.Name)
+	}
+	return nil
+}
+
+func stripErrPrefix(err error) string {
+	s := err.Error()
+	for _, prefix := range []string{ErrBadRequest.Error() + ": ", ErrConflict.Error() + ": "} {
+		if strings.HasPrefix(s, prefix) {
+			return strings.TrimPrefix(s, prefix)
+		}
+	}
+	return s
+}
+
 func (s *MasterService) validateOrAllocatePort(node *store.Node, desired int, excludeTunnelID uint) (int, error) {
 	ranges, err := types.NewPortsRangeSliceFromString(node.AllowPorts)
 	if err != nil || len(ranges) == 0 {
@@ -547,10 +749,10 @@ func (s *MasterService) validateOrAllocatePort(node *store.Node, desired int, ex
 
 	if desired > 0 {
 		if !portInRanges(desired, ranges) {
-			return 0, fmt.Errorf("%w: port %d is outside node allowed range (%s)", ErrBadRequest, desired, node.AllowPorts)
+			return 0, fmt.Errorf("%w: 端口 %d 不在节点允许范围 (%s) 内", ErrBadRequest, desired, node.AllowPorts)
 		}
 		if usedSet[desired] {
-			return 0, fmt.Errorf("%w: port %d is already in use on node %q", ErrConflict, desired, node.Name)
+			return 0, fmt.Errorf("%w: 端口 %d 在节点 %q 上已被占用", ErrConflict, desired, node.Name)
 		}
 		return desired, nil
 	}
@@ -569,32 +771,34 @@ func (s *MasterService) validateOrAllocatePort(node *store.Node, desired int, ex
 			}
 		}
 	}
-	return 0, fmt.Errorf("%w: no available ports on node %q", ErrConflict, node.Name)
+	return 0, fmt.Errorf("%w: 节点 %q 允许端口段已无可用端口", ErrConflict, node.Name)
 }
 
 func (s *MasterService) validateSubdomain(node *store.Node, sub string, excludeTunnelID uint) error {
 	if node.SubDomainHost == "" {
-		return fmt.Errorf("%w: node %q has no wildcard subdomain_host configured", ErrBadRequest, node.Name)
+		return fmt.Errorf("%w: 节点 %q 尚未配置泛解析根域名", ErrBadRequest, node.Name)
 	}
 	if !subdomainRegex.MatchString(sub) {
-		return fmt.Errorf("%w: subdomain must be 1-32 lowercase alphanumeric/hyphen chars", ErrBadRequest)
+		return fmt.Errorf("%w: 域名前缀须为 1-32 位小写字母、数字或连字符（不能以连字符开头或结尾）", ErrBadRequest)
 	}
 	settings, err := s.Store.GetSettings()
 	if err == nil && settings.ReservedSubdomains != "" {
 		for _, r := range strings.Split(settings.ReservedSubdomains, ",") {
 			if strings.EqualFold(strings.TrimSpace(r), sub) {
-				return fmt.Errorf("%w: subdomain %q is reserved", ErrBadRequest, sub)
+				return fmt.Errorf("%w: 域名前缀 %q 为系统保留词", ErrBadRequest, sub)
 			}
 		}
 	}
 	var cnt int64
-	q := s.Store.DB.Model(&store.Tunnel{}).Where("node_id = ? AND subdomain = ?", node.ID, sub)
+	q := s.Store.DB.Model(&store.Tunnel{}).Where("node_id = ? AND LOWER(sub_domain) = ?", node.ID, strings.ToLower(sub))
 	if excludeTunnelID > 0 {
 		q = q.Where("id != ?", excludeTunnelID)
 	}
-	q.Count(&cnt)
+	if err := q.Count(&cnt).Error; err != nil {
+		return err
+	}
 	if cnt > 0 {
-		return fmt.Errorf("%w: subdomain %q is already taken on node %q", ErrConflict, sub, node.Name)
+		return fmt.Errorf("%w: 域名前缀 %q 在节点 %q 上已被占用（HTTP/HTTPS 共用前缀，仅允许出现一次）", ErrConflict, sub, node.Name)
 	}
 	return nil
 }

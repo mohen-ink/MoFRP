@@ -158,6 +158,37 @@ func TestTunnelValidationAndZeroTrustPlugin(t *testing.T) {
 		t.Fatalf("CreateTunnel http failed: %v", err)
 	}
 
+	// Same subdomain prefix across http + https must be rejected on the same node
+	if _, err := svc.CreateTunnel(user, TunnelInput{
+		NodeID:    node.ID,
+		Name:      "web-https",
+		Protocol:  "https",
+		LocalIP:   "127.0.0.1",
+		LocalPort: 3000,
+		SubDomain: "demo-app",
+	}, "127.0.0.1"); err == nil {
+		t.Fatal("expected duplicate subdomain across http+https to be rejected")
+	}
+
+	// Live CheckTunnelTarget verifies uniqueness and exclude_id on edit
+	chkConflict, err := svc.CheckTunnelTarget(user, TunnelCheckInput{
+		NodeID:    node.ID,
+		Protocol:  "https",
+		SubDomain: "demo-app",
+	})
+	if err != nil || chkConflict.Valid {
+		t.Fatalf("expected CheckTunnelTarget conflict for demo-app across https, got valid=%v err=%v", chkConflict, err)
+	}
+	chkSelf, err := svc.CheckTunnelTarget(user, TunnelCheckInput{
+		NodeID:    node.ID,
+		Protocol:  "https",
+		SubDomain: "demo-app",
+		ExcludeID: httpTunnel.ID,
+	})
+	if err != nil || !chkSelf.Valid || chkSelf.Warning == "" {
+		t.Fatalf("expected CheckTunnelTarget valid with AutoHTTPS warning when excluding self, got %+v err=%v", chkSelf, err)
+	}
+
 	// Simulate client online in Hub for one-time token & login validation
 	// IssueConnectToken must fail when client is offline
 	if _, err := svc.IssueConnectToken(client.ID, node.ID); err == nil {

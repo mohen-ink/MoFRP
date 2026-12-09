@@ -51,6 +51,7 @@ const (
 	TypeNodeSelfUpdate   = "node_self_update"
 	TypeNodeUpdateStatus = "node_update_status"
 	TypeReqNodeLogs      = "req_node_logs"
+	TypeNodeHTTPSHosts   = "node_https_hosts"
 
 	// Client <-> Master
 	TypeClientHello        = "client_hello"
@@ -124,6 +125,13 @@ type ReqNodeLogsReq struct {
 // ReqNodeLogsResp returns recent runtime logs captured on the node.
 type ReqNodeLogsResp struct {
 	Logs []NodeLogEntry `json:"logs"`
+}
+
+// NodeHTTPSHostsPayload instructs a node which subdomain hosts belong to HTTPS tunnels
+// so plain HTTP requests on VhostHTTPPort can be redirected to HTTPS.
+type NodeHTTPSHostsPayload struct {
+	VhostHTTPSPort int      `json:"vhost_https_port"`
+	Hosts          []string `json:"hosts"`
 }
 
 // NodeConfigPayload is pushed by Master to configure/reload in-memory frp/server.

@@ -87,10 +87,10 @@ type Node struct {
 	Name           string     `gorm:"size:64;uniqueIndex;not null" json:"name"`
 	Host           string     `gorm:"size:255;not null" json:"host"`
 	BindPort       int        `gorm:"not null;default:7000" json:"bind_port"`
-	VhostHTTPPort  int        `gorm:"not null" json:"vhost_http_port"`
-	VhostHTTPSPort int        `gorm:"not null" json:"vhost_https_port"`
+	VhostHTTPPort  int        `gorm:"column:vhost_http_port;not null" json:"vhost_http_port"`
+	VhostHTTPSPort int        `gorm:"column:vhost_https_port;not null" json:"vhost_https_port"`
 	SubDomainHost  string     `gorm:"size:255" json:"subdomain_host"`
-	AutoHTTPS      bool       `gorm:"not null;default:false" json:"auto_https"`
+	AutoHTTPS      bool       `gorm:"column:auto_https;not null;default:false" json:"auto_https"`
 	AllowPorts     string     `gorm:"size:255;not null;default:10000-20000" json:"allow_ports"`
 	AllowProtocols string     `gorm:"size:64;not null;default:tcp,udp,http,https" json:"allow_protocols"`
 	SecretHash     string     `gorm:"size:128;not null" json:"-"`

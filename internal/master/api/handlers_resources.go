@@ -280,6 +280,26 @@ func (s *Server) handleListTunnels(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"tunnels": tunnels})
 }
 
+func (s *Server) handleCheckTunnelTarget(c *gin.Context) {
+	u := currentUser(c)
+	nodeID, _ := strconv.ParseUint(strings.TrimSpace(c.Query("node_id")), 10, 64)
+	remotePort, _ := strconv.Atoi(strings.TrimSpace(c.Query("remote_port")))
+	excludeID, _ := strconv.ParseUint(strings.TrimSpace(c.Query("exclude_id")), 10, 64)
+
+	res, err := s.Svc.CheckTunnelTarget(u, service.TunnelCheckInput{
+		NodeID:     uint(nodeID),
+		Protocol:   c.Query("protocol"),
+		RemotePort: remotePort,
+		SubDomain:  c.Query("subdomain"),
+		ExcludeID:  uint(excludeID),
+	})
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, res)
+}
+
 func (s *Server) handleCreateTunnel(c *gin.Context) {
 	u := currentUser(c)
 	var in service.TunnelInput

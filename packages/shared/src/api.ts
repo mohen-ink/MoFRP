@@ -12,6 +12,7 @@ import type {
   SystemSettings,
   SystemVersionInfo,
   Tunnel,
+  TunnelCheckResult,
   TunnelPayload,
   UpdateCheckResult,
   User,
@@ -174,6 +175,22 @@ export class ApiClient {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  }
+
+  checkTunnelTarget(params: {
+    node_id: number;
+    protocol: string;
+    remote_port?: number;
+    subdomain?: string;
+    exclude_id?: number;
+  }) {
+    const q = new URLSearchParams();
+    q.set('node_id', String(params.node_id || 0));
+    q.set('protocol', params.protocol);
+    if (params.remote_port !== undefined) q.set('remote_port', String(params.remote_port));
+    if (params.subdomain !== undefined) q.set('subdomain', params.subdomain);
+    if (params.exclude_id) q.set('exclude_id', String(params.exclude_id));
+    return this.request<TunnelCheckResult>(`/api/tunnels/check?${q.toString()}`);
   }
 
   updateTunnel(id: number, payload: Partial<TunnelPayload>) {

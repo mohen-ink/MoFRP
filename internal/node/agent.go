@@ -185,6 +185,11 @@ func (a *Agent) connectAndServe(ctx context.Context, requestRestart func()) erro
 				// Immediately report updated frps health & error state to Master
 				a.sendHeartbeat()
 			}
+		case protocol.TypeNodeHTTPSHosts:
+			var p protocol.NodeHTTPSHostsPayload
+			if err := json.Unmarshal(env.Payload, &p); err == nil {
+				a.runner.SetHTTPSRedirectHosts(p.Hosts, p.VhostHTTPSPort)
+			}
 		case protocol.TypeReqNodeLogs:
 			var req protocol.ReqNodeLogsReq
 			_ = json.Unmarshal(env.Payload, &req)

@@ -2,8 +2,16 @@ package e2e
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -290,5 +298,187 @@ func TestEndToEndMasterNodeClient(t *testing.T) {
 	if !reconnectedOK {
 		t.Fatalf("client failed to reconnect with fresh token after node restart; statuses=%+v logs=%+v",
 			eng.Pool.SnapshotStatuses(), eng.Logs.Snapshot())
+	}
+}
+
+func TestEndToEndAutoHTTPSAndHTTPRedirect(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if _, _, err := st.EnsureAdmin("admin", "admin12345"); err != nil {
+		t.Fatalf("ensure admin: %v", err)
+	}
+	var admin store.User
+	st.DB.Where("username = ?", "admin").First(&admin)
+
+	h := hub.NewHub("e2e-https-secret", 2*time.Second)
+	svc := service.NewMasterService(st, h, "e2e-https-jwt")
+	srv := api.NewServer(svc, true)
+	masterHTTP := httptest.NewServer(srv.Engine())
+	defer masterHTTP.Close()
+	defer h.Shutdown(context.Background())
+
+	bindPort := pickFreePort(t)
+	vhostHTTPPort := pickFreePort(t)
+	vhostHTTPSPort := pickFreePort(t)
+	remotePort := pickFreePort(t)
+	allowRange := fmt.Sprintf("%d-%d", remotePort, remotePort+3)
+
+	nd, nodeSecret, err := svc.CreateNode(admin.ID, admin.Username, service.NodeInput{
+		Name:           "https-e2e",
+		Host:           "127.0.0.1",
+		BindPort:       bindPort,
+		VhostHTTPPort:  vhostHTTPPort,
+		VhostHTTPSPort: vhostHTTPSPort,
+		SubDomainHost:  "localtest.me",
+		AllowPorts:     allowRange,
+		AllowProtocols: "tcp,udp,http,https",
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateNode: %v", err)
+	}
+
+	// Upload manual wildcard cert for *.localtest.me so AutoHTTPS is enabled on the node
+	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "*.localtest.me"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"*.localtest.me", "localtest.me"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create test cert: %v", err)
+	}
+	keyDER, _ := x509.MarshalECPrivateKey(priv)
+	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}))
+	if _, err := svc.UploadManualCert(admin.ID, admin.Username, nd.ID, certPEM, keyPEM, "127.0.0.1"); err != nil {
+		t.Fatalf("UploadManualCert: %v", err)
+	}
+	var chkNode store.Node
+	st.DB.First(&chkNode, nd.ID)
+	var chkCert store.Certificate
+	st.DB.Where("node_id = ?", nd.ID).First(&chkCert)
+	if !chkNode.AutoHTTPS || chkCert.KeyPEMEnc == "" {
+		t.Fatalf("post-UploadManualCert state bad: auto_https=%v cert_status=%q key_len=%d",
+			chkNode.AutoHTTPS, chkCert.Status, len(chkCert.KeyPEMEnc))
+	}
+
+	nodeAgent, err := node.NewAgent(masterHTTP.URL, nd.ID, nodeSecret)
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	nodeCtx, nodeCancel := context.WithCancel(context.Background())
+	defer nodeCancel()
+	go func() {
+		_ = nodeAgent.Run(nodeCtx)
+	}()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if h.IsNodeOnline(nd.ID) {
+			if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", vhostHTTPSPort), 200*time.Millisecond); err == nil {
+				_ = c.Close()
+				break
+			}
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	// Local plain HTTP backend (simulating test_server.py on 127.0.0.1)
+	localBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "OK:%s:%s:%s", r.Host, r.Header.Get("X-Forwarded-Proto"), r.URL.RequestURI())
+	}))
+	defer localBackend.Close()
+	localPort := localBackend.Listener.Addr().(*net.TCPAddr).Port
+
+	// Create an HTTPS tunnel pointing to the local plain HTTP backend
+	_, err = svc.CreateTunnel(&admin, service.TunnelInput{
+		NodeID:    nd.ID,
+		Name:      "e2e-https",
+		Protocol:  "https",
+		LocalIP:   "127.0.0.1",
+		LocalPort: localPort,
+		SubDomain: "secure",
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateTunnel https: %v", err)
+	}
+
+	eng := client.NewEngine(filepath.Join(t.TempDir(), "session.json"))
+	defer eng.Stop()
+	sess, err := eng.Login(masterHTTP.URL, "admin", "admin12345", "HTTPS-E2E", 0)
+	if err != nil {
+		t.Fatalf("client Login: %v", err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && !h.IsClientOnline(sess.ClientID) {
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	// 1. Visiting HTTPS tunnel over HTTPS terminates TLS on node and reaches plain HTTP backend
+	httpsClient := &http.Client{
+		Timeout: 3 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				InsecureSkipVerify: true,
+				ServerName:         "secure.localtest.me",
+			},
+		},
+	}
+	var httpsOK bool
+	var lastStatus int
+	var lastBody string
+	var lastErr error
+	deadline = time.Now().Add(12 * time.Second)
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("https://127.0.0.1:%d/ping?a=1", vhostHTTPSPort), nil)
+		req.Host = "secure.localtest.me"
+		resp, err := httpsClient.Do(req)
+		if err != nil {
+			lastErr = err
+		} else {
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			lastStatus = resp.StatusCode
+			lastBody = string(b)
+			lastErr = nil
+			// frp's vhost reverse proxy rewrites X-Forwarded-Proto, so only assert host+path here;
+			// the TLS handshake itself proves the node terminated HTTPS.
+			if resp.StatusCode == http.StatusOK && strings.HasPrefix(string(b), "OK:secure.localtest.me:") && strings.HasSuffix(string(b), ":/ping?a=1") {
+				httpsOK = true
+				break
+			}
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if !httpsOK {
+		t.Fatalf("Auto-HTTPS termination for https tunnel did not succeed (status=%d body=%q err=%v); logs=%+v",
+			lastStatus, lastBody, lastErr, eng.Logs.Snapshot())
+	}
+
+	// 2. Visiting the same HTTPS tunnel over plain HTTP returns 301 redirect to https://
+	noRedirClient := &http.Client{
+		Timeout: 3 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	reqHTTP, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/ping?a=1", vhostHTTPPort), nil)
+	reqHTTP.Host = fmt.Sprintf("secure.localtest.me:%d", vhostHTTPPort)
+	respHTTP, err := noRedirClient.Do(reqHTTP)
+	if err != nil {
+		t.Fatalf("HTTP redirect probe failed: %v", err)
+	}
+	_ = respHTTP.Body.Close()
+	wantLoc := fmt.Sprintf("https://secure.localtest.me:%d/ping?a=1", vhostHTTPSPort)
+	if respHTTP.StatusCode != http.StatusMovedPermanently || respHTTP.Header.Get("Location") != wantLoc {
+		t.Fatalf("expected 301 redirect to %q, got status=%d location=%q",
+			wantLoc, respHTTP.StatusCode, respHTTP.Header.Get("Location"))
 	}
 }

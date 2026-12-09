@@ -125,7 +125,14 @@ func (s *MasterService) ValidateFrpNewProxy(req protocol.AuthNewProxyReq) protoc
 	if !tunnel.Enabled {
 		return protocol.AuthNewProxyResp{Allowed: false, Reject: "tunnel is disabled"}
 	}
-	if !strings.EqualFold(tunnel.Protocol, req.ProxyType) {
+	protoMatch := strings.EqualFold(tunnel.Protocol, req.ProxyType)
+	if !protoMatch && strings.EqualFold(tunnel.Protocol, "https") && strings.EqualFold(req.ProxyType, "http") {
+		var node store.Node
+		if err := s.Store.DB.Select("id", "auto_https").First(&node, req.NodeID).Error; err == nil && node.AutoHTTPS {
+			protoMatch = true
+		}
+	}
+	if !protoMatch {
 		return protocol.AuthNewProxyResp{Allowed: false, Reject: "protocol mismatch"}
 	}
 

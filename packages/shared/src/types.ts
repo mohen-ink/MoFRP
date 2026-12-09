@@ -230,3 +230,12 @@ export interface TunnelPayload {
   bandwidth_limit_mbps: number;
   enabled?: boolean;
 }
+
+export interface TunnelCheckResult {
+  valid: boolean;
+  message: string;
+  warning?: string;
+  allocated_port?: number;
+  endpoint?: string;
+  auto_https: boolean;
+}

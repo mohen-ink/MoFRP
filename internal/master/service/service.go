@@ -71,6 +71,7 @@ func NewMasterService(st *store.Store, h *hub.Hub, jwtSecret string) *MasterServ
 				"last_seen_at": now,
 			})
 			_ = svc.PushNodeConfig(nodeID)
+			_ = svc.PushNodeHTTPSHosts(nodeID)
 		},
 		OnNodeDisconnected: func(nodeID uint) {
 			st.DB.Model(&store.Node{}).Where("id = ?", nodeID).Updates(map[string]any{

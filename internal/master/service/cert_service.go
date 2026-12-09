@@ -266,7 +266,9 @@ func (s *MasterService) IssueNodeWildcardCert(actorID uint, actorName string, no
 	if node.VhostHTTPSPort == 0 {
 		updates["vhost_https_port"] = 443
 	}
-	_ = s.Store.DB.Model(&node).Updates(updates).Error
+	if err := s.Store.DB.Model(&node).Updates(updates).Error; err != nil {
+		return nil, err
+	}
 	_ = s.PushNodeConfig(node.ID)
 	s.resyncClientsForNode(node.ID)
 
@@ -342,7 +344,9 @@ func (s *MasterService) UploadManualCert(actorID uint, actorName string, nodeID 
 	if node.VhostHTTPSPort == 0 {
 		updates["vhost_https_port"] = 443
 	}
-	_ = s.Store.DB.Model(&node).Updates(updates).Error
+	if err := s.Store.DB.Model(&node).Updates(updates).Error; err != nil {
+		return nil, err
+	}
 	_ = s.PushNodeConfig(node.ID)
 	s.resyncClientsForNode(node.ID)
 
@@ -370,7 +374,9 @@ func (s *MasterService) DeleteCert(actorID uint, actorName string, certID uint, 
 	if err := s.Store.DB.Delete(&cert).Error; err != nil {
 		return err
 	}
-	_ = s.Store.DB.Model(&store.Node{}).Where("id = ?", cert.NodeID).Update("auto_https", false).Error
+	if err := s.Store.DB.Model(&store.Node{}).Where("id = ?", cert.NodeID).Update("auto_https", false).Error; err != nil {
+		return err
+	}
 	_ = s.PushNodeConfig(cert.NodeID)
 	s.resyncClientsForNode(cert.NodeID)
 	s.Store.AddAudit(actorID, actorName, "cert.delete", cert.Domain, fmt.Sprintf("node#%d", cert.NodeID), ip)
@@ -417,11 +423,12 @@ func (s *MasterService) renewExpiringCertificates() {
 }
 
 func (s *MasterService) resyncClientsForNode(nodeID uint) {
-	var clientIDs []uint
-	s.Store.DB.Model(&store.Tunnel{}).Where("node_id = ?", nodeID).Distinct("client_id").Pluck("client_id", &clientIDs)
-	for _, cid := range clientIDs {
-		_ = s.SyncClientTunnels(cid)
+	var userIDs []uint
+	s.Store.DB.Model(&store.Tunnel{}).Where("node_id = ?", nodeID).Distinct("user_id").Pluck("user_id", &userIDs)
+	for _, uid := range userIDs {
+		s.SyncUserTunnels(uid)
 	}
+	_ = s.PushNodeHTTPSHosts(nodeID)
 }
 
 func (s *MasterService) markCertError(cert *store.Certificate, err error) (*store.Certificate, error) {

@@ -60,6 +60,9 @@ func Open(dsn string) (*Store, error) {
 		}
 	}
 
+	hasLegacyAutoHTTPS := tableHasColumn(db, "nodes", "auto_http_s") && !tableHasColumn(db, "nodes", "auto_https")
+	hasLegacyHTTPSPort := tableHasColumn(db, "nodes", "vhost_http_s_port") && !tableHasColumn(db, "nodes", "vhost_https_port")
+
 	if err := db.AutoMigrate(
 		&SystemSetting{},
 		&User{},
@@ -77,6 +80,15 @@ func Open(dsn string) (*Store, error) {
 	}
 
 	s := &Store{DB: db}
+	if hasLegacyHTTPSPort {
+		_ = s.DB.Exec("UPDATE nodes SET vhost_https_port = vhost_http_s_port WHERE vhost_http_s_port > 0").Error
+	}
+	if hasLegacyAutoHTTPS {
+		_ = s.DB.Exec("UPDATE nodes SET auto_https = auto_http_s").Error
+		_ = s.DB.Exec(`UPDATE nodes SET auto_https = 1,
+			vhost_https_port = CASE WHEN vhost_https_port <= 0 THEN 443 ELSE vhost_https_port END
+			WHERE EXISTS (SELECT 1 FROM certificates WHERE certificates.node_id = nodes.id AND certificates.status = ?)`, CertStatusValid).Error
+	}
 	if err := s.migrateDropTunnelClientFK(); err != nil {
 		return nil, fmt.Errorf("migrate tunnels fk: %w", err)
 	}
@@ -84,6 +96,22 @@ func Open(dsn string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+func tableHasColumn(db *gorm.DB, table, col string) bool {
+	type colRow struct {
+		Name string `gorm:"column:name"`
+	}
+	var cols []colRow
+	if err := db.Raw("PRAGMA table_info(" + table + ")").Scan(&cols).Error; err != nil {
+		return false
+	}
+	for _, c := range cols {
+		if strings.EqualFold(c.Name, col) {
+			return true
+		}
+	}
+	return false
 }
 
 // migrateDropTunnelClientFK upgrades legacy SQLite databases where `tunnels.client_id` had a
