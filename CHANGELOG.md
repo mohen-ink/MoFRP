@@ -2,6 +2,16 @@
 
 All notable changes to **MoFRP** will be documented in this file.
 
+## [v0.1.4] - 2026-12-09
+
+### 新增
+- **节点服务健康监控与异常告警**：`mofrp-node` 启动或热重载内嵌 `frps` 后立即上报 `frps_status`（`running`/`error`/`stopped`）与完整错误原因 `frps_error`；当节点控制面在线但 `frps` 启动异常时，面板徽标切换为红色「服务异常」并展示报错横幅，避免假在线误判。
+- **服务器系统健康指标上报与展示**：`mofrp-node` 纯 Go 零依赖采集 Linux 主机 CPU 使用率与核数、内存占用、根分区 `/` 磁盘占用、1m/5m/15m Load、Uptime 及网卡实时出入速率，随 10 秒心跳上报 Master；管理员在节点页可直接查看可视化健康条与实时负载（对普通用户自动脱敏隐藏）。
+- **节点实时运行日志在线查看**：`mofrp-node` 内置 500 行环形缓冲同步捕获节点自身及内嵌 `frps` 日志；Master 新增 `CallNodeRPC` 与管理员接口 `GET /api/nodes/:id/logs`，节点页新增日志弹窗支持手动刷新、3 秒自动刷新与一键复制。
+
+### 修复
+- **端口冲突导致 `7000` 端口僵尸监听泄漏**：`mofrp-node` 在调用 `frp/server.NewService` 前对 `BindPort` / `VhostHTTPPort` / `VhostHTTPSPort` 执行统一端口预检，避免如 `:80` 被占用时 `frps` 提前泄漏 `:7000` 监听导致客户端建连后无响应超时。
+
 ## [v0.1.3] - 2026-12-09
 
 ### 新增
