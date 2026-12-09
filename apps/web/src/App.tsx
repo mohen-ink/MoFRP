@@ -98,9 +98,9 @@ function Shell() {
   };
 
   return (
-    <div className="min-h-screen flex bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div className="h-screen overflow-hidden flex bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Minimalist Neutral Sidebar */}
-      <aside className="w-[224px] shrink-0 border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] flex flex-col justify-between p-3.5">
+      <aside className="w-[224px] shrink-0 h-full border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] flex flex-col justify-between p-3.5">
         <div className="space-y-6">
           <div className="flex items-center gap-2.5 px-2 pt-1">
             <div className="w-7 h-7 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] flex items-center justify-center font-mono-num text-xs font-semibold">

@@ -119,6 +119,29 @@ export function SettingsPage() {
     }
   };
 
+  // Poll /api/health until the restarted Master answers, then reload. A fixed delay races the
+  // restart: if the new process is still booting (or migrating), the reload hits a 502.
+  const waitForMasterRestart = async () => {
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 1200));
+      try {
+        const res = await fetch('/api/health', { cache: 'no-store' });
+        if (res.ok) {
+          window.location.reload();
+          return;
+        }
+      } catch {
+        // still down: connection refused or 502 from the reverse proxy
+      }
+    }
+    setUpdateBanner({
+      type: 'err',
+      text: '等待 Master 重启超时，请稍后手动刷新页面，或检查 systemctl status mofrp-master。',
+    });
+    setUpdatingMaster(false);
+  };
+
   const handleSelfUpdateMaster = async () => {
     const target = checkRes?.latest_version || '最新版本';
     if (
@@ -139,9 +162,9 @@ export function SettingsPage() {
       });
       setUpdateBanner({
         type: 'ok',
-        text: `Master 已更新至 ${res.version} 并同步 ${res.synced?.length || 0} 个全平台产物，正在重启服务（4 秒后自动刷新）...`,
+        text: `Master 已更新至 ${res.version} 并同步 ${res.synced?.length || 0} 个全平台产物，正在等待服务就绪后自动刷新...`,
       });
-      setTimeout(() => window.location.reload(), 4500);
+      await waitForMasterRestart();
     } catch (e: any) {
       setUpdateBanner({ type: 'err', text: `更新 Master 失败：${e?.message || '未知错误'}` });
       setUpdatingMaster(false);
