@@ -93,6 +93,7 @@ export interface SystemSettings {
   github_repo: string;
   github_mirror: string;
   use_github_mirror: boolean;
+  update_proxy_url: string;
   synced_version: string;
   download_base_url: string;
 }
@@ -137,6 +138,7 @@ export interface SystemVersionInfo {
   github_repo?: string;
   github_mirror?: string;
   use_github_mirror?: boolean;
+  update_proxy_url?: string;
   download_base_url?: string;
 }
 
@@ -152,6 +154,7 @@ export interface UpdateCheckResult {
   use_github_mirror: boolean;
   github_mirror: string;
   github_repo: string;
+  update_proxy_url?: string;
 }
 
 export interface SyncResult {

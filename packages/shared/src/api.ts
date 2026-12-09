@@ -72,6 +72,13 @@ export class ApiClient {
     return this.request<{ user: User }>('/api/auth/me');
   }
 
+  updateProfile(username: string) {
+    return this.request<{ user: User; token: string }>('/api/auth/profile', {
+      method: 'PUT',
+      body: JSON.stringify({ username }),
+    });
+  }
+
   changePassword(old_password: string, new_password: string) {
     return this.request<{ ok: boolean }>('/api/auth/password', {
       method: 'PUT',
@@ -200,7 +207,7 @@ export class ApiClient {
   }
 
   updateUser(id: number, payload: Partial<User> & { password?: string }) {
-    return this.request<{ user: User }>(`/api/users/${id}`, {
+    return this.request<{ user: User; token?: string }>(`/api/users/${id}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
     });
@@ -301,22 +308,23 @@ export class ApiClient {
     return this.request<SystemVersionInfo>('/api/system/version');
   }
 
-  checkUpdate(use_mirror?: boolean, mirror?: string) {
+  checkUpdate(use_mirror?: boolean, mirror?: string, proxy_url?: string) {
     const q = new URLSearchParams();
     if (use_mirror !== undefined) q.set('use_mirror', use_mirror ? '1' : '0');
     if (mirror) q.set('mirror', mirror);
+    if (proxy_url !== undefined) q.set('proxy_url', proxy_url);
     const qs = q.toString();
     return this.request<UpdateCheckResult>(`/api/system/update/check${qs ? `?${qs}` : ''}`);
   }
 
-  syncDownloads(payload?: { tag?: string; use_mirror?: boolean; mirror_url?: string }) {
+  syncDownloads(payload?: { tag?: string; use_mirror?: boolean; mirror_url?: string; proxy_url?: string }) {
     return this.request<SyncResult>('/api/system/update/sync', {
       method: 'POST',
       body: JSON.stringify(payload || {}),
     });
   }
 
-  selfUpdateMaster(payload?: { tag?: string; use_mirror?: boolean; mirror_url?: string }) {
+  selfUpdateMaster(payload?: { tag?: string; use_mirror?: boolean; mirror_url?: string; proxy_url?: string }) {
     return this.request<SyncResult>('/api/system/update/master', {
       method: 'POST',
       body: JSON.stringify(payload || {}),

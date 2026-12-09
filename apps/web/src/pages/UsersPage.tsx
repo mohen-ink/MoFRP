@@ -14,13 +14,14 @@ import {
 } from '../components/ui';
 
 export function UsersPage() {
-  const { api } = useAuth();
+  const { api, user: currentUser, setSession, refreshUser } = useAuth();
   const [tab, setTab] = useState<'users' | 'invites'>('users');
   const [users, setUsers] = useState<User[]>([]);
   const [invites, setInvites] = useState<InviteCode[]>([]);
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<User | null>(null);
   const [err, setErr] = useState('');
+  const [actionErr, setActionErr] = useState('');
 
   const [form, setForm] = useState({
     username: '',
@@ -76,9 +77,15 @@ export function UsersPage() {
     e.preventDefault();
     setErr('');
     const quotaBytes = Math.max(0, form.traffic_quota_gb) * 1024 * 1024 * 1024;
+    const trimmedUsername = form.username.trim();
+    if (trimmedUsername.length < 3 || trimmedUsername.length > 32) {
+      setErr('用户名长度需为 3-32 个字符');
+      return;
+    }
     try {
       if (editing) {
-        await api.updateUser(editing.id, {
+        const res = await api.updateUser(editing.id, {
+          username: trimmedUsername,
           password: form.password || undefined,
           role: form.role,
           status: form.status,
@@ -86,9 +93,16 @@ export function UsersPage() {
           max_bandwidth_mbps: form.max_bandwidth_mbps,
           traffic_quota_bytes: quotaBytes,
         });
+        if (editing.id === currentUser?.id) {
+          if (res.token) {
+            setSession(res.token, res.user);
+          } else {
+            await refreshUser();
+          }
+        }
       } else {
         await api.createUser({
-          username: form.username,
+          username: trimmedUsername,
           password: form.password,
           role: form.role,
           max_tunnels: form.max_tunnels,
@@ -102,6 +116,12 @@ export function UsersPage() {
       setErr(e?.message || '操作失败');
     }
   };
+
+  const activeAdminCount = users.filter((u) => u.role === 'admin' && u.status === 'active').length;
+  const isEditingSelf = !!editing && editing.id === currentUser?.id;
+  const isLastActiveAdmin =
+    !!editing && editing.role === 'admin' && editing.status === 'active' && activeAdminCount <= 1;
+  const lockAdminControls = isEditingSelf || isLastActiveAdmin;
 
   const handleCreateInvite = async () => {
     await api.createInvite(5, 168);
@@ -154,6 +174,12 @@ export function UsersPage() {
         </div>
       </div>
 
+      {actionErr && (
+        <div className="px-3.5 py-2.5 rounded-lg text-xs bg-[var(--status-err-bg)] text-[var(--status-err)]">
+          {actionErr}
+        </div>
+      )}
+
       {tab === 'users' ? (
         <Card className="overflow-hidden">
           <div className="overflow-x-auto">
@@ -169,62 +195,92 @@ export function UsersPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-subtle)]">
-                {users.map((u) => (
-                  <tr key={u.id} className="hover:bg-[var(--bg-subtle)]/35">
-                    <td className="py-3 px-4">
-                      <div className="font-medium text-[var(--text-primary)]">{u.username}</div>
-                      <div className="text-[11px] text-[var(--text-muted)]">
-                        {u.role === 'admin' ? '管理员' : '成员'} · #{u.id}
-                      </div>
-                    </td>
-                    <td className="py-3 px-4">
-                      <StatusBadge
-                        status={u.status === 'active' ? 'ok' : 'err'}
-                        label={u.status === 'active' ? '正常' : '已禁用'}
-                      />
-                    </td>
-                    <td className="py-3 px-4 font-mono-num text-xs">
-                      {u.max_tunnels > 0 ? `${u.max_tunnels} 条` : '不限'}
-                    </td>
-                    <td className="py-3 px-4 font-mono-num text-xs">
-                      {u.max_bandwidth_mbps > 0 ? `${u.max_bandwidth_mbps} Mbps` : '不限'}
-                    </td>
-                    <td className="py-3 px-4 font-mono-num text-xs text-[var(--text-secondary)]">
-                      {formatBytes(u.traffic_used_bytes)} /{' '}
-                      {u.traffic_quota_bytes > 0 ? formatBytes(u.traffic_quota_bytes) : '不限'}
-                    </td>
-                    <td className="py-3 px-4 text-right">
-                      <div className="inline-flex items-center gap-1">
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          title="清零已用流量"
-                          onClick={async () => {
-                            await api.resetUserTraffic(u.id);
-                            await load();
-                          }}
-                        >
-                          <RotateCcw className="w-3.5 h-3.5" />
-                        </Button>
-                        <Button variant="ghost" size="icon" title="编辑" onClick={() => openEdit(u)}>
-                          <Pencil className="w-3.5 h-3.5" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          title="删除"
-                          onClick={async () => {
-                            if (!confirm(`确定删除用户 ${u.username} 及其全部资源吗？`)) return;
-                            await api.deleteUser(u.id);
-                            await load();
-                          }}
-                        >
-                          <Trash2 className="w-3.5 h-3.5 text-[var(--status-err)]" />
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                {users.map((u) => {
+                  const isSelf = u.id === currentUser?.id;
+                  const isOnlyActiveAdmin =
+                    u.role === 'admin' && u.status === 'active' && activeAdminCount <= 1;
+                  const cannotDelete = isSelf || isOnlyActiveAdmin;
+                  return (
+                    <tr key={u.id} className="hover:bg-[var(--bg-subtle)]/35">
+                      <td className="py-3 px-4">
+                        <div className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                          <span>{u.username}</span>
+                          {isSelf && (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-normal bg-[var(--bg-subtle)] text-[var(--text-secondary)] border border-[var(--border-subtle)]">
+                              当前
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-[var(--text-muted)]">
+                          {u.role === 'admin' ? '管理员' : '成员'} · #{u.id}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4">
+                        <StatusBadge
+                          status={u.status === 'active' ? 'ok' : 'err'}
+                          label={u.status === 'active' ? '正常' : '已禁用'}
+                        />
+                      </td>
+                      <td className="py-3 px-4 font-mono-num text-xs">
+                        {u.max_tunnels > 0 ? `${u.max_tunnels} 条` : '不限'}
+                      </td>
+                      <td className="py-3 px-4 font-mono-num text-xs">
+                        {u.max_bandwidth_mbps > 0 ? `${u.max_bandwidth_mbps} Mbps` : '不限'}
+                      </td>
+                      <td className="py-3 px-4 font-mono-num text-xs text-[var(--text-secondary)]">
+                        {formatBytes(u.traffic_used_bytes)} /{' '}
+                        {u.traffic_quota_bytes > 0 ? formatBytes(u.traffic_quota_bytes) : '不限'}
+                      </td>
+                      <td className="py-3 px-4 text-right">
+                        <div className="inline-flex items-center gap-1">
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            title="清零已用流量"
+                            onClick={async () => {
+                              setActionErr('');
+                              try {
+                                await api.resetUserTraffic(u.id);
+                                await load();
+                              } catch (e: any) {
+                                setActionErr(e?.message || '操作失败');
+                              }
+                            }}
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          </Button>
+                          <Button variant="ghost" size="icon" title="编辑" onClick={() => openEdit(u)}>
+                            <Pencil className="w-3.5 h-3.5" />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            disabled={cannotDelete}
+                            title={
+                              isSelf
+                                ? '不可删除当前登录账号'
+                                : isOnlyActiveAdmin
+                                ? '系统至少需保留一名管理员'
+                                : '删除'
+                            }
+                            onClick={async () => {
+                              if (!confirm(`确定删除用户 ${u.username} 及其全部资源吗？`)) return;
+                              setActionErr('');
+                              try {
+                                await api.deleteUser(u.id);
+                                await load();
+                              } catch (e: any) {
+                                setActionErr(e?.message || '删除失败');
+                              }
+                            }}
+                          >
+                            <Trash2 className="w-3.5 h-3.5 text-[var(--status-err)]" />
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -282,14 +338,14 @@ export function UsersPage() {
 
       <Modal open={modalOpen} title={editing ? `编辑用户 · ${editing.username}` : '新建成员'} onClose={() => setModalOpen(false)}>
         <form onSubmit={handleSave} className="space-y-4">
-          {!editing && (
-            <Input
-              label="用户名"
-              value={form.username}
-              onChange={(e) => setForm({ ...form, username: e.target.value })}
-              required
-            />
-          )}
+          <Input
+            label="用户名（3-32 位字符）"
+            value={form.username}
+            onChange={(e) => setForm({ ...form, username: e.target.value })}
+            minLength={3}
+            maxLength={32}
+            required
+          />
           <Input
             label={editing ? '重置密码（留空不修改）' : '初始密码'}
             type="password"
@@ -301,6 +357,14 @@ export function UsersPage() {
             <Select
               label="角色"
               value={form.role}
+              disabled={lockAdminControls}
+              hint={
+                isEditingSelf
+                  ? '不可修改当前登录管理员的角色'
+                  : isLastActiveAdmin
+                  ? '系统至少需保留一名启用状态的管理员'
+                  : undefined
+              }
               onChange={(e) => setForm({ ...form, role: e.target.value as 'admin' | 'user' })}
             >
               <option value="user">普通成员</option>
@@ -310,6 +374,14 @@ export function UsersPage() {
               <Select
                 label="账号状态"
                 value={form.status}
+                disabled={lockAdminControls}
+                hint={
+                  isEditingSelf
+                    ? '不可禁用当前登录账号'
+                    : isLastActiveAdmin
+                    ? '不可禁用最后一名管理员'
+                    : undefined
+                }
                 onChange={(e) => setForm({ ...form, status: e.target.value as 'active' | 'disabled' })}
               >
                 <option value="active">正常</option>

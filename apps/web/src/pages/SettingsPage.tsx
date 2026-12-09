@@ -17,6 +17,8 @@ export function SettingsPage() {
   const [settings, setSettings] = useState<SystemSettings | null>(null);
   const [logs, setLogs] = useState<AuditLog[]>([]);
   const [savedMsg, setSavedMsg] = useState('');
+  const [savedErr, setSavedErr] = useState('');
+  const [savingUpdateCfg, setSavingUpdateCfg] = useState(false);
 
   // Version & Downloads state
   const [verInfo, setVerInfo] = useState<SystemVersionInfo | null>(null);
@@ -44,17 +46,47 @@ export function SettingsPage() {
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!settings) return;
-    await api.updateSettings(settings);
-    setSavedMsg('设置已保存');
-    setTimeout(() => setSavedMsg(''), 2000);
-    await load();
+    setSavedErr('');
+    setSavedMsg('');
+    try {
+      await api.updateSettings(settings);
+      setSavedMsg('设置已保存');
+      setTimeout(() => setSavedMsg(''), 2000);
+      await load();
+    } catch (e: any) {
+      setSavedErr(e?.message || '保存失败');
+    }
+  };
+
+  const handleSaveUpdateConfig = async () => {
+    if (!settings) return;
+    setSavingUpdateCfg(true);
+    setUpdateBanner(null);
+    try {
+      await api.updateSettings({
+        use_github_mirror: settings.use_github_mirror,
+        github_mirror: settings.github_mirror,
+        update_proxy_url: settings.update_proxy_url,
+        download_base_url: settings.download_base_url,
+      });
+      setUpdateBanner({ type: 'ok', text: '更新源与代理配置已保存' });
+      await load();
+    } catch (e: any) {
+      setUpdateBanner({ type: 'err', text: `保存更新配置失败：${e?.message || '未知错误'}` });
+    } finally {
+      setSavingUpdateCfg(false);
+    }
   };
 
   const handleCheckUpdate = async () => {
     setChecking(true);
     setUpdateBanner(null);
     try {
-      const res = await api.checkUpdate(settings?.use_github_mirror, settings?.github_mirror);
+      const res = await api.checkUpdate(
+        settings?.use_github_mirror,
+        settings?.github_mirror,
+        settings?.update_proxy_url ?? ''
+      );
       setCheckRes(res);
     } catch (e: any) {
       setUpdateBanner({ type: 'err', text: `检查更新失败：${e?.message || '无法连接 GitHub'}` });
@@ -71,6 +103,7 @@ export function SettingsPage() {
         tag: checkRes?.latest_version || '',
         use_mirror: settings?.use_github_mirror,
         mirror_url: settings?.github_mirror,
+        proxy_url: settings?.update_proxy_url ?? '',
       });
       setUpdateBanner({
         type: 'ok',
@@ -102,6 +135,7 @@ export function SettingsPage() {
         tag: checkRes?.latest_version || '',
         use_mirror: settings?.use_github_mirror,
         mirror_url: settings?.github_mirror,
+        proxy_url: settings?.update_proxy_url ?? '',
       });
       setUpdateBanner({
         type: 'ok',
@@ -162,31 +196,53 @@ export function SettingsPage() {
         </div>
 
         {settings && (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2 border-t border-[var(--border-subtle)] items-end">
-            <div className="flex items-center justify-between p-2.5 rounded-lg bg-[var(--bg-subtle)]/60 border border-[var(--border-subtle)]">
-              <div>
-                <div className="text-xs font-medium text-[var(--text-primary)]">GitHub 加速源</div>
-                <div className="text-[11px] text-[var(--text-muted)]">关闭则直连 GitHub</div>
+          <div className="space-y-3 pt-2 border-t border-[var(--border-subtle)]">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-start">
+              <div className="flex items-center justify-between p-2.5 rounded-lg bg-[var(--bg-subtle)]/60 border border-[var(--border-subtle)] md:mt-5">
+                <div>
+                  <div className="text-xs font-medium text-[var(--text-primary)]">GitHub 加速源</div>
+                  <div className="text-[11px] text-[var(--text-muted)]">关闭则直连 GitHub（可配合下方代理使用）</div>
+                </div>
+                <Switch
+                  checked={settings.use_github_mirror}
+                  onChange={(v) => setSettings({ ...settings, use_github_mirror: v })}
+                />
               </div>
-              <Switch
-                checked={settings.use_github_mirror}
-                onChange={(v) => setSettings({ ...settings, use_github_mirror: v })}
+              <Input
+                label="加速源地址"
+                value={settings.github_mirror}
+                onChange={(e) => setSettings({ ...settings, github_mirror: e.target.value })}
+                placeholder="https://ghfast.top/"
+                className="font-mono-num"
+              />
+              <Input
+                label="Master 更新代理地址（可选）"
+                value={settings.update_proxy_url || ''}
+                onChange={(e) => setSettings({ ...settings, update_proxy_url: e.target.value })}
+                placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
+                hint="用于 Master 检查更新与拉取 Release，支持 http / https / socks5 / socks5h，留空则直连或遵循环境变量"
+                className="font-mono-num"
+              />
+              <Input
+                label="内置下载外网地址（可选）"
+                value={settings.download_base_url}
+                onChange={(e) => setSettings({ ...settings, download_base_url: e.target.value })}
+                placeholder="留空自动使用当前访问域名"
+                hint="用于生成节点一键安装脚本和内置下载仓链接"
+                className="font-mono-num"
               />
             </div>
-            <Input
-              label="加速源地址"
-              value={settings.github_mirror}
-              onChange={(e) => setSettings({ ...settings, github_mirror: e.target.value })}
-              placeholder="https://ghfast.top/"
-              className="font-mono-num"
-            />
-            <Input
-              label="内置下载外网地址（可选）"
-              value={settings.download_base_url}
-              onChange={(e) => setSettings({ ...settings, download_base_url: e.target.value })}
-              placeholder="留空自动使用当前访问域名"
-              className="font-mono-num"
-            />
+            <div className="flex justify-end">
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={handleSaveUpdateConfig}
+                disabled={savingUpdateCfg}
+              >
+                {savingUpdateCfg ? '保存中...' : '保存更新配置'}
+              </Button>
+            </div>
           </div>
         )}
 
@@ -343,7 +399,9 @@ export function SettingsPage() {
             />
 
             <div className="flex items-center justify-between pt-2">
-              <span className="text-xs text-[var(--status-ok)]">{savedMsg}</span>
+              <span className={`text-xs ${savedErr ? 'text-[var(--status-err)]' : 'text-[var(--status-ok)]'}`}>
+                {savedErr || savedMsg}
+              </span>
               <Button type="submit">保存设置</Button>
             </div>
           </form>

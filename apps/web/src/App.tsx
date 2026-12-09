@@ -11,6 +11,7 @@ import {
   Moon,
   Sun,
   KeyRound,
+  Pencil,
 } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { LoginPage } from './pages/LoginPage';
@@ -26,12 +27,16 @@ import { Button, Input, Modal } from './components/ui';
 type NavKey = 'dashboard' | 'tunnels' | 'nodes' | 'clients' | 'certs' | 'users' | 'settings';
 
 function Shell() {
-  const { api, user, loading, dark, toggleDark, logout } = useAuth();
+  const { api, user, loading, dark, toggleDark, setSession, logout } = useAuth();
   const [nav, setNav] = useState<NavKey>('dashboard');
   const [pwdOpen, setPwdOpen] = useState(false);
   const [oldPwd, setOldPwd] = useState('');
   const [newPwd, setNewPwd] = useState('');
   const [pwdErr, setPwdErr] = useState('');
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [newUsername, setNewUsername] = useState('');
+  const [profileErr, setProfileErr] = useState('');
+  const [savingProfile, setSavingProfile] = useState(false);
 
   if (loading) {
     return (
@@ -63,6 +68,32 @@ function Shell() {
       setNewPwd('');
     } catch (e: any) {
       setPwdErr(e?.message || '修改失败');
+    }
+  };
+
+  const openProfileModal = () => {
+    setNewUsername(user.username);
+    setProfileErr('');
+    setProfileOpen(true);
+  };
+
+  const handleUpdateUsername = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setProfileErr('');
+    const trimmed = newUsername.trim();
+    if (trimmed.length < 3 || trimmed.length > 32) {
+      setProfileErr('用户名长度需为 3-32 个字符');
+      return;
+    }
+    setSavingProfile(true);
+    try {
+      const res = await api.updateProfile(trimmed);
+      setSession(res.token, res.user);
+      setProfileOpen(false);
+    } catch (e: any) {
+      setProfileErr(e?.message || '修改失败');
+    } finally {
+      setSavingProfile(false);
     }
   };
 
@@ -107,14 +138,22 @@ function Shell() {
         </div>
 
         <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2">
-          <div className="flex items-center justify-between px-2">
-            <div className="min-w-0">
-              <div className="text-xs font-medium truncate">{user.username}</div>
+          <div className="flex items-center justify-between px-1 gap-1">
+            <button
+              type="button"
+              onClick={openProfileModal}
+              title="点击修改用户名"
+              className="group min-w-0 flex-1 text-left px-1.5 py-1 rounded-lg hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer"
+            >
+              <div className="flex items-center gap-1">
+                <span className="text-xs font-medium truncate">{user.username}</span>
+                <Pencil className="w-3 h-3 shrink-0 text-[var(--text-muted)] opacity-60 group-hover:opacity-100" />
+              </div>
               <div className="text-[10px] text-[var(--text-muted)]">
                 {isAdmin ? 'Administrator' : 'Member'}
               </div>
-            </div>
-            <div className="flex items-center gap-0.5">
+            </button>
+            <div className="flex items-center gap-0.5 shrink-0">
               <Button variant="ghost" size="icon" onClick={toggleDark} title="浅/深色主题">
                 {dark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
               </Button>
@@ -141,6 +180,33 @@ function Shell() {
           {nav === 'settings' && isAdmin && <SettingsPage />}
         </div>
       </main>
+
+      <Modal open={profileOpen} title="修改用户名" onClose={() => setProfileOpen(false)} width="max-w-sm">
+        <form onSubmit={handleUpdateUsername} className="space-y-4">
+          <Input
+            label="新用户名（3-32 位字符）"
+            value={newUsername}
+            onChange={(e) => setNewUsername(e.target.value)}
+            minLength={3}
+            maxLength={32}
+            hint="修改后下次登录请使用新用户名"
+            required
+          />
+          {profileErr && (
+            <div className="px-3 py-2 rounded-lg text-xs bg-[var(--status-err-bg)] text-[var(--status-err)]">
+              {profileErr}
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <Button type="button" variant="secondary" onClick={() => setProfileOpen(false)}>
+              取消
+            </Button>
+            <Button type="submit" disabled={savingProfile}>
+              {savingProfile ? '保存中...' : '确认修改'}
+            </Button>
+          </div>
+        </form>
+      </Modal>
 
       <Modal open={pwdOpen} title="修改登录密码" onClose={() => setPwdOpen(false)} width="max-w-sm">
         <form onSubmit={handleChangePwd} className="space-y-4">

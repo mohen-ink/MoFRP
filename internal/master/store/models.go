@@ -48,6 +48,7 @@ type SystemSetting struct {
 	GitHubRepo            string    `gorm:"size:128;not null;default:mohen-ink/MoFRP" json:"github_repo"`
 	GitHubMirror          string    `gorm:"size:255;not null;default:https://ghfast.top/" json:"github_mirror"`
 	UseGitHubMirror       bool      `gorm:"not null;default:true" json:"use_github_mirror"`
+	UpdateProxyURL        string    `gorm:"size:255" json:"update_proxy_url"`
 	SyncedVersion         string    `gorm:"size:32" json:"synced_version"`
 	DownloadBaseURL       string    `gorm:"size:255" json:"download_base_url"`
 	UpdatedAt             time.Time `json:"updated_at"`

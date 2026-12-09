@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -316,6 +317,7 @@ func (s *Server) handleSystemVersion(c *gin.Context) {
 		resp["github_repo"] = cfg.GitHubRepo
 		resp["github_mirror"] = cfg.GitHubMirror
 		resp["use_github_mirror"] = cfg.UseGitHubMirror
+		resp["update_proxy_url"] = cfg.UpdateProxyURL
 		resp["download_base_url"] = cfg.DownloadBaseURL
 	}
 	c.JSON(http.StatusOK, resp)
@@ -328,8 +330,16 @@ func (s *Server) handleCheckUpdate(c *gin.Context) {
 		useMirror = &b
 	}
 	mirror := c.Query("mirror")
-	res, err := s.Svc.CheckLatestRelease(useMirror, mirror)
+	var proxyURL *string
+	if v, ok := c.GetQuery("proxy_url"); ok {
+		proxyURL = &v
+	}
+	res, err := s.Svc.CheckLatestRelease(useMirror, mirror, proxyURL)
 	if err != nil {
+		if errors.Is(err, service.ErrBadRequest) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
@@ -339,13 +349,18 @@ func (s *Server) handleCheckUpdate(c *gin.Context) {
 func (s *Server) handleSyncDownloads(c *gin.Context) {
 	actor := currentUser(c)
 	var body struct {
-		Tag       string `json:"tag"`
-		UseMirror *bool  `json:"use_mirror"`
-		MirrorURL string `json:"mirror_url"`
+		Tag       string  `json:"tag"`
+		UseMirror *bool   `json:"use_mirror"`
+		MirrorURL string  `json:"mirror_url"`
+		ProxyURL  *string `json:"proxy_url"`
 	}
 	_ = c.ShouldBindJSON(&body)
-	res, err := s.Svc.SyncReleaseBinaries(body.Tag, body.UseMirror, body.MirrorURL)
+	res, err := s.Svc.SyncReleaseBinaries(body.Tag, body.UseMirror, body.MirrorURL, body.ProxyURL)
 	if err != nil {
+		if errors.Is(err, service.ErrBadRequest) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
@@ -356,13 +371,18 @@ func (s *Server) handleSyncDownloads(c *gin.Context) {
 func (s *Server) handleSelfUpdateMaster(c *gin.Context) {
 	actor := currentUser(c)
 	var body struct {
-		Tag       string `json:"tag"`
-		UseMirror *bool  `json:"use_mirror"`
-		MirrorURL string `json:"mirror_url"`
+		Tag       string  `json:"tag"`
+		UseMirror *bool   `json:"use_mirror"`
+		MirrorURL string  `json:"mirror_url"`
+		ProxyURL  *string `json:"proxy_url"`
 	}
 	_ = c.ShouldBindJSON(&body)
-	res, err := s.Svc.SelfUpdateMaster(actor.ID, actor.Username, body.Tag, body.UseMirror, body.MirrorURL, c.ClientIP())
+	res, err := s.Svc.SelfUpdateMaster(actor.ID, actor.Username, body.Tag, body.UseMirror, body.MirrorURL, body.ProxyURL, c.ClientIP())
 	if err != nil {
+		if errors.Is(err, service.ErrBadRequest) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}

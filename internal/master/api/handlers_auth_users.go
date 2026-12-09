@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
 	"mofrp/internal/master/service"
 	"mofrp/internal/master/store"
@@ -111,6 +112,50 @@ func (s *Server) handleClientLogin(c *gin.Context) {
 func (s *Server) handleMe(c *gin.Context) {
 	u := currentUser(c)
 	c.JSON(http.StatusOK, gin.H{"user": u})
+}
+
+func (s *Server) handleUpdateProfile(c *gin.Context) {
+	u := currentUser(c)
+	var body struct {
+		Username string `json:"username"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid json"})
+		return
+	}
+	newUsername := strings.TrimSpace(body.Username)
+	if len(newUsername) < 3 || len(newUsername) > 32 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "username must be 3-32 characters"})
+		return
+	}
+	oldUsername := u.Username
+	if newUsername != oldUsername {
+		err := s.Svc.Store.DB.Transaction(func(tx *gorm.DB) error {
+			var existing int64
+			if err := tx.Model(&store.User{}).Where("username = ? AND id != ?", newUsername, u.ID).Count(&existing).Error; err != nil {
+				return err
+			}
+			if existing > 0 {
+				return fmt.Errorf("%w: username already exists", service.ErrConflict)
+			}
+			if err := tx.Model(&store.User{}).Where("id = ?", u.ID).Update("username", newUsername).Error; err != nil {
+				return fmt.Errorf("%w: username already exists", service.ErrConflict)
+			}
+			return nil
+		})
+		if err != nil {
+			writeServiceError(c, err)
+			return
+		}
+		u.Username = newUsername
+		s.Svc.Store.AddAudit(u.ID, u.Username, "auth.update_profile", u.Username, fmt.Sprintf("username: %s -> %s", oldUsername, newUsername), c.ClientIP())
+	}
+	token, err := s.Svc.IssueJWT(u)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"user": u, "token": token})
 }
 
 func (s *Server) handleChangePassword(c *gin.Context) {
@@ -263,8 +308,8 @@ func (s *Server) handleCreateUser(c *gin.Context) {
 		return
 	}
 	body.Username = strings.TrimSpace(body.Username)
-	if len(body.Username) < 3 || len(body.Password) < 6 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "username >= 3 chars and password >= 6 chars required"})
+	if len(body.Username) < 3 || len(body.Username) > 32 || len(body.Password) < 6 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "username must be 3-32 chars and password >= 6 chars"})
 		return
 	}
 	role := store.RoleUser
@@ -299,23 +344,31 @@ func (s *Server) handleUpdateUser(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var user store.User
-	if err := s.Svc.Store.DB.First(&user, id).Error; err != nil {
-		writeServiceError(c, service.ErrNotFound)
-		return
-	}
 	var body struct {
-		Password          string `json:"password"`
-		Role              string `json:"role"`
-		Status            string `json:"status"`
-		MaxTunnels        *int   `json:"max_tunnels"`
-		MaxBandwidthMbps  *int   `json:"max_bandwidth_mbps"`
-		TrafficQuotaBytes *int64 `json:"traffic_quota_bytes"`
+		Username          *string `json:"username"`
+		Password          string  `json:"password"`
+		Role              string  `json:"role"`
+		Status            string  `json:"status"`
+		MaxTunnels        *int    `json:"max_tunnels"`
+		MaxBandwidthMbps  *int    `json:"max_bandwidth_mbps"`
+		TrafficQuotaBytes *int64  `json:"traffic_quota_bytes"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid json"})
 		return
 	}
+
+	var newUsername *string
+	if body.Username != nil {
+		u := strings.TrimSpace(*body.Username)
+		if len(u) < 3 || len(u) > 32 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "username must be 3-32 characters"})
+			return
+		}
+		newUsername = &u
+	}
+
+	var newPassHash string
 	if body.Password != "" {
 		if len(body.Password) < 6 {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "password >= 6 chars required"})
@@ -326,29 +379,78 @@ func (s *Server) handleUpdateUser(c *gin.Context) {
 			writeServiceError(c, err)
 			return
 		}
-		user.PasswordHash = hash
+		newPassHash = hash
 	}
-	if body.Role == store.RoleAdmin || body.Role == store.RoleUser {
-		user.Role = body.Role
-	}
-	wasActive := user.Status == store.UserStatusActive
-	if body.Status == store.UserStatusActive || body.Status == store.UserStatusDisabled {
-		if user.ID == actor.ID && body.Status == store.UserStatusDisabled {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "cannot disable yourself"})
-			return
+
+	var user store.User
+	var oldUsername, oldRole string
+	var wasActive bool
+
+	err := s.Svc.Store.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.First(&user, id).Error; err != nil {
+			return service.ErrNotFound
 		}
-		user.Status = body.Status
-	}
-	if body.MaxTunnels != nil {
-		user.MaxTunnels = *body.MaxTunnels
-	}
-	if body.MaxBandwidthMbps != nil {
-		user.MaxBandwidthMbps = *body.MaxBandwidthMbps
-	}
-	if body.TrafficQuotaBytes != nil {
-		user.TrafficQuotaBytes = *body.TrafficQuotaBytes
-	}
-	if err := s.Svc.Store.DB.Save(&user).Error; err != nil {
+		oldUsername = user.Username
+		oldRole = user.Role
+		wasActive = user.Status == store.UserStatusActive
+
+		nextRole := user.Role
+		if body.Role == store.RoleAdmin || body.Role == store.RoleUser {
+			nextRole = body.Role
+		}
+		nextStatus := user.Status
+		if body.Status == store.UserStatusActive || body.Status == store.UserStatusDisabled {
+			nextStatus = body.Status
+		}
+
+		if user.ID == actor.ID && user.Role == store.RoleAdmin && nextRole != store.RoleAdmin {
+			return fmt.Errorf("%w: cannot demote yourself from admin", service.ErrBadRequest)
+		}
+		if user.ID == actor.ID && nextStatus == store.UserStatusDisabled {
+			return fmt.Errorf("%w: cannot disable yourself", service.ErrBadRequest)
+		}
+
+		wasActiveAdmin := user.Role == store.RoleAdmin && user.Status == store.UserStatusActive
+		willBeActiveAdmin := nextRole == store.RoleAdmin && nextStatus == store.UserStatusActive
+		if wasActiveAdmin && !willBeActiveAdmin {
+			var otherActiveAdmins int64
+			if err := tx.Model(&store.User{}).
+				Where("role = ? AND status = ? AND id != ?", store.RoleAdmin, store.UserStatusActive, user.ID).
+				Count(&otherActiveAdmins).Error; err != nil {
+				return err
+			}
+			if otherActiveAdmins == 0 {
+				return fmt.Errorf("%w: at least one active admin must remain", service.ErrBadRequest)
+			}
+		}
+
+		if newUsername != nil && *newUsername != user.Username {
+			var existing int64
+			if err := tx.Model(&store.User{}).Where("username = ? AND id != ?", *newUsername, user.ID).Count(&existing).Error; err != nil {
+				return err
+			}
+			if existing > 0 {
+				return fmt.Errorf("%w: username already exists", service.ErrConflict)
+			}
+			user.Username = *newUsername
+		}
+		if newPassHash != "" {
+			user.PasswordHash = newPassHash
+		}
+		user.Role = nextRole
+		user.Status = nextStatus
+		if body.MaxTunnels != nil {
+			user.MaxTunnels = *body.MaxTunnels
+		}
+		if body.MaxBandwidthMbps != nil {
+			user.MaxBandwidthMbps = *body.MaxBandwidthMbps
+		}
+		if body.TrafficQuotaBytes != nil {
+			user.TrafficQuotaBytes = *body.TrafficQuotaBytes
+		}
+		return tx.Save(&user).Error
+	})
+	if err != nil {
 		writeServiceError(c, err)
 		return
 	}
@@ -361,8 +463,27 @@ func (s *Server) handleUpdateUser(c *gin.Context) {
 			s.Svc.Hub.KickClientImmediately(cl.ID, "account disabled by admin", false)
 		}
 	}
-	s.Svc.Store.AddAudit(actor.ID, actor.Username, "user.update", user.Username, "status="+user.Status, c.ClientIP())
-	c.JSON(http.StatusOK, gin.H{"user": user})
+
+	details := []string{"status=" + user.Status}
+	if oldRole != user.Role {
+		details = append(details, fmt.Sprintf("role=%s->%s", oldRole, user.Role))
+	}
+	if oldUsername != user.Username {
+		details = append(details, fmt.Sprintf("username=%s->%s", oldUsername, user.Username))
+	}
+	actorName := actor.Username
+	if actor.ID == user.ID {
+		actorName = user.Username
+	}
+	s.Svc.Store.AddAudit(actor.ID, actorName, "user.update", user.Username, strings.Join(details, ", "), c.ClientIP())
+
+	resp := gin.H{"user": user}
+	if actor.ID == user.ID {
+		if token, err := s.Svc.IssueJWT(&user); err == nil {
+			resp["token"] = token
+		}
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 func (s *Server) handleResetUserTraffic(c *gin.Context) {
@@ -390,15 +511,44 @@ func (s *Server) handleDeleteUser(c *gin.Context) {
 		return
 	}
 	var clients []store.Client
-	s.Svc.Store.DB.Where("user_id = ?", id).Find(&clients)
+	var targetName string
+	err := s.Svc.Store.DB.Transaction(func(tx *gorm.DB) error {
+		var user store.User
+		if err := tx.First(&user, id).Error; err != nil {
+			return service.ErrNotFound
+		}
+		if user.Role == store.RoleAdmin && user.Status == store.UserStatusActive {
+			var otherActiveAdmins int64
+			if err := tx.Model(&store.User{}).
+				Where("role = ? AND status = ? AND id != ?", store.RoleAdmin, store.UserStatusActive, user.ID).
+				Count(&otherActiveAdmins).Error; err != nil {
+				return err
+			}
+			if otherActiveAdmins == 0 {
+				return fmt.Errorf("%w: at least one active admin must remain", service.ErrBadRequest)
+			}
+		}
+		targetName = user.Username
+		tx.Where("user_id = ?", id).Find(&clients)
+		if err := tx.Where("user_id = ?", id).Delete(&store.Tunnel{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ?", id).Delete(&store.Client{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ?", id).Delete(&store.UserNodePermission{}).Error; err != nil {
+			return err
+		}
+		return tx.Delete(&store.User{}, id).Error
+	})
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
 	for _, cl := range clients {
 		s.Svc.Hub.KickClientImmediately(cl.ID, "user deleted", true)
 	}
-	s.Svc.Store.DB.Where("user_id = ?", id).Delete(&store.Tunnel{})
-	s.Svc.Store.DB.Where("user_id = ?", id).Delete(&store.Client{})
-	s.Svc.Store.DB.Where("user_id = ?", id).Delete(&store.UserNodePermission{})
-	s.Svc.Store.DB.Delete(&store.User{}, id)
-	s.Svc.Store.AddAudit(actor.ID, actor.Username, "user.delete", fmt.Sprintf("user#%d", id), "deleted with resources", c.ClientIP())
+	s.Svc.Store.AddAudit(actor.ID, actor.Username, "user.delete", fmt.Sprintf("user#%d (%s)", id, targetName), "deleted with resources", c.ClientIP())
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
@@ -470,15 +620,16 @@ func (s *Server) handleUpdateSettings(c *gin.Context) {
 		return
 	}
 	var body struct {
-		SiteName              string `json:"site_name"`
-		RegistrationMode      string `json:"registration_mode"`
-		DefaultMaxTunnels     *int   `json:"default_max_tunnels"`
-		DefaultMaxBandwidth   *int   `json:"default_max_bandwidth_mbps"`
-		DefaultTrafficQuotaGB *int64 `json:"default_traffic_quota_gb"`
-		ReservedSubdomains    string `json:"reserved_subdomains"`
-		GitHubRepo            string `json:"github_repo"`
-		GitHubMirror          string `json:"github_mirror"`
-		UseGitHubMirror       *bool  `json:"use_github_mirror"`
+		SiteName              string  `json:"site_name"`
+		RegistrationMode      string  `json:"registration_mode"`
+		DefaultMaxTunnels     *int    `json:"default_max_tunnels"`
+		DefaultMaxBandwidth   *int    `json:"default_max_bandwidth_mbps"`
+		DefaultTrafficQuotaGB *int64  `json:"default_traffic_quota_gb"`
+		ReservedSubdomains    string  `json:"reserved_subdomains"`
+		GitHubRepo            string  `json:"github_repo"`
+		GitHubMirror          string  `json:"github_mirror"`
+		UseGitHubMirror       *bool   `json:"use_github_mirror"`
+		UpdateProxyURL        *string `json:"update_proxy_url"`
 		DownloadBaseURL       *string `json:"download_base_url"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
@@ -511,6 +662,14 @@ func (s *Server) handleUpdateSettings(c *gin.Context) {
 	}
 	if body.UseGitHubMirror != nil {
 		cfg.UseGitHubMirror = *body.UseGitHubMirror
+	}
+	if body.UpdateProxyURL != nil {
+		proxyURL := strings.TrimSpace(*body.UpdateProxyURL)
+		if _, err := service.ValidateProxyURL(proxyURL); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		cfg.UpdateProxyURL = proxyURL
 	}
 	if body.DownloadBaseURL != nil {
 		cfg.DownloadBaseURL = strings.TrimSpace(*body.DownloadBaseURL)

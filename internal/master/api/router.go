@@ -58,6 +58,7 @@ func (s *Server) Engine() *gin.Engine {
 	authed.Use(s.authMiddleware())
 	{
 		authed.GET("/auth/me", s.handleMe)
+		authed.PUT("/auth/profile", s.handleUpdateProfile)
 		authed.PUT("/auth/password", s.handleChangePassword)
 		authed.GET("/dashboard", s.handleDashboard)
 

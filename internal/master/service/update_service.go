@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -44,6 +45,7 @@ type UpdateCheckResult struct {
 	UseGitHubMirror bool     `json:"use_github_mirror"`
 	GitHubMirror    string   `json:"github_mirror"`
 	GitHubRepo      string   `json:"github_repo"`
+	UpdateProxyURL  string   `json:"update_proxy_url"`
 }
 
 type DownloadItem struct {
@@ -60,11 +62,60 @@ type SyncResult struct {
 	Restarting bool     `json:"restarting,omitempty"`
 }
 
-func (s *MasterService) resolveMirrorOptions(useMirror *bool, mirrorURL string) (repo string, use bool, mirror string) {
+// ValidateProxyURL validates an optional HTTP/HTTPS/SOCKS5 proxy URL for Master updates.
+func ValidateProxyURL(raw string) (*url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid update proxy url: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, fmt.Errorf("update proxy url must use http://, https://, socks5://, or socks5h://")
+	}
+	if strings.TrimSpace(u.Host) == "" || strings.TrimSpace(u.Hostname()) == "" {
+		return nil, fmt.Errorf("update proxy url must include a host")
+	}
+	return u, nil
+}
+
+func newUpdateHTTPClient(timeout time.Duration, proxyRaw string, noRedirect bool) (*http.Client, error) {
+	parsedProxy, err := ValidateProxyURL(proxyRaw)
+	if err != nil {
+		return nil, err
+	}
+	var tr *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	if parsedProxy != nil {
+		tr.Proxy = http.ProxyURL(parsedProxy)
+	}
+	c := &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+	}
+	if noRedirect {
+		c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
+	return c, nil
+}
+
+func (s *MasterService) resolveUpdateOptions(useMirror *bool, mirrorURL string, proxyURL *string) (repo string, use bool, mirror string, proxy string) {
 	cfg, err := s.Store.GetSettings()
 	repo = "mohen-ink/MoFRP"
 	use = true
 	mirror = "https://ghfast.top/"
+	proxy = ""
 	if err == nil {
 		if strings.TrimSpace(cfg.GitHubRepo) != "" {
 			repo = strings.TrimSpace(cfg.GitHubRepo)
@@ -73,6 +124,7 @@ func (s *MasterService) resolveMirrorOptions(useMirror *bool, mirrorURL string) 
 		if strings.TrimSpace(cfg.GitHubMirror) != "" {
 			mirror = strings.TrimSpace(cfg.GitHubMirror)
 		}
+		proxy = strings.TrimSpace(cfg.UpdateProxyURL)
 	}
 	if useMirror != nil {
 		use = *useMirror
@@ -80,10 +132,13 @@ func (s *MasterService) resolveMirrorOptions(useMirror *bool, mirrorURL string) 
 	if strings.TrimSpace(mirrorURL) != "" {
 		mirror = strings.TrimSpace(mirrorURL)
 	}
+	if proxyURL != nil {
+		proxy = strings.TrimSpace(*proxyURL)
+	}
 	if !strings.HasSuffix(mirror, "/") {
 		mirror += "/"
 	}
-	return repo, use, mirror
+	return repo, use, mirror, proxy
 }
 
 func applyGitHubMirror(rawURL string, useMirror bool, mirrorBase string) string {
@@ -96,15 +151,18 @@ func applyGitHubMirror(rawURL string, useMirror bool, mirrorBase string) string 
 	return rawURL
 }
 
-func (s *MasterService) CheckLatestRelease(useMirror *bool, mirrorURL string) (*UpdateCheckResult, error) {
-	repo, use, mirror := s.resolveMirrorOptions(useMirror, mirrorURL)
+func (s *MasterService) CheckLatestRelease(useMirror *bool, mirrorURL string, proxyURL *string) (*UpdateCheckResult, error) {
+	repo, use, mirror, proxy := s.resolveUpdateOptions(useMirror, mirrorURL, proxyURL)
 	cfg, _ := s.Store.GetSettings()
 	synced := ""
 	if cfg != nil {
 		synced = cfg.SyncedVersion
 	}
 
-	client := &http.Client{Timeout: 20 * time.Second}
+	client, err := newUpdateHTTPClient(20*time.Second, proxy, false)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrBadRequest, err)
+	}
 	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
 	req, _ := http.NewRequest(http.MethodGet, apiURL, nil)
 	req.Header.Set("Accept", "application/vnd.github+json")
@@ -137,7 +195,7 @@ func (s *MasterService) CheckLatestRelease(useMirror *bool, mirrorURL string) (*
 			_ = resp.Body.Close()
 		}
 		// Fallback via redirect on releases/latest (works even through mirror when api.github.com is blocked)
-		tag, fbErr := discoverLatestTagViaRedirect(repo, use, mirror)
+		tag, fbErr := discoverLatestTagViaRedirect(repo, use, mirror, proxy)
 		if fbErr != nil {
 			if err != nil {
 				return nil, fmt.Errorf("failed to query github release: %v (fallback: %v)", err, fbErr)
@@ -161,16 +219,15 @@ func (s *MasterService) CheckLatestRelease(useMirror *bool, mirrorURL string) (*
 		UseGitHubMirror: use,
 		GitHubMirror:    mirror,
 		GitHubRepo:      repo,
+		UpdateProxyURL:  proxy,
 	}, nil
 }
 
-func discoverLatestTagViaRedirect(repo string, useMirror bool, mirrorBase string) (string, error) {
+func discoverLatestTagViaRedirect(repo string, useMirror bool, mirrorBase, proxyURL string) (string, error) {
 	target := applyGitHubMirror(fmt.Sprintf("https://github.com/%s/releases/latest", repo), useMirror, mirrorBase)
-	noRedirectClient := &http.Client{
-		Timeout: 20 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+	noRedirectClient, err := newUpdateHTTPClient(20*time.Second, proxyURL, true)
+	if err != nil {
+		return "", err
 	}
 	req, _ := http.NewRequest(http.MethodGet, target, nil)
 	req.Header.Set("User-Agent", "MoFRP-Master/"+version.Version)
@@ -193,16 +250,19 @@ func discoverLatestTagViaRedirect(repo string, useMirror bool, mirrorBase string
 }
 
 // SyncReleaseBinaries downloads SHA256SUMS and all release binaries into DownloadsDir and verifies SHA-256.
-func (s *MasterService) SyncReleaseBinaries(tag string, useMirror *bool, mirrorURL string) (*SyncResult, error) {
+func (s *MasterService) SyncReleaseBinaries(tag string, useMirror *bool, mirrorURL string, proxyURL *string) (*SyncResult, error) {
 	s.updateMu.Lock()
 	defer s.updateMu.Unlock()
-	return s.syncReleaseBinariesLocked(tag, useMirror, mirrorURL)
+	return s.syncReleaseBinariesLocked(tag, useMirror, mirrorURL, proxyURL)
 }
 
-func (s *MasterService) syncReleaseBinariesLocked(tag string, useMirror *bool, mirrorURL string) (*SyncResult, error) {
-	repo, use, mirror := s.resolveMirrorOptions(useMirror, mirrorURL)
+func (s *MasterService) syncReleaseBinariesLocked(tag string, useMirror *bool, mirrorURL string, proxyURL *string) (*SyncResult, error) {
+	repo, use, mirror, proxy := s.resolveUpdateOptions(useMirror, mirrorURL, proxyURL)
+	if _, err := ValidateProxyURL(proxy); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrBadRequest, err)
+	}
 	if strings.TrimSpace(tag) == "" {
-		chk, err := s.CheckLatestRelease(useMirror, mirrorURL)
+		chk, err := s.CheckLatestRelease(useMirror, mirrorURL, proxyURL)
 		if err != nil {
 			return nil, err
 		}
@@ -217,7 +277,7 @@ func (s *MasterService) syncReleaseBinariesLocked(tag string, useMirror *bool, m
 
 	baseRaw := fmt.Sprintf("https://github.com/%s/releases/download/%s/", repo, tag)
 	sumsURL := applyGitHubMirror(baseRaw+"SHA256SUMS", use, mirror)
-	sumsBytes, err := httpDownloadBytes(sumsURL, 30*time.Second)
+	sumsBytes, err := httpDownloadBytes(sumsURL, proxy, 30*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("download SHA256SUMS failed: %w", err)
 	}
@@ -247,7 +307,7 @@ func (s *MasterService) syncReleaseBinariesLocked(tag string, useMirror *bool, m
 		}
 		assetURL := applyGitHubMirror(baseRaw+name, use, mirror)
 		tmp := dst + ".tmp"
-		if err := httpDownloadFile(assetURL, tmp, 10*time.Minute); err != nil {
+		if err := httpDownloadFile(assetURL, tmp, proxy, 10*time.Minute); err != nil {
 			_ = os.Remove(tmp)
 			log.Printf("[master] sync asset %s failed: %v", name, err)
 			res.Skipped = append(res.Skipped, name)
@@ -275,11 +335,12 @@ func (s *MasterService) syncReleaseBinariesLocked(tag string, useMirror *bool, m
 		_ = os.Rename(sumsTmp, filepath.Join(s.DownloadsDir, "SHA256SUMS"))
 	}
 
-	// Persist synced version & mirror preference
+	// Persist synced version, mirror & proxy preference
 	if cfg, err := s.Store.GetSettings(); err == nil {
 		cfg.SyncedVersion = tag
 		cfg.UseGitHubMirror = use
 		cfg.GitHubMirror = mirror
+		cfg.UpdateProxyURL = proxy
 		_ = s.Store.DB.Save(cfg).Error
 	}
 	return res, nil
@@ -287,11 +348,11 @@ func (s *MasterService) syncReleaseBinariesLocked(tag string, useMirror *bool, m
 
 // SelfUpdateMaster syncs all release binaries into DownloadsDir, replaces the running master binary atomically,
 // and triggers graceful shutdown after 1.5s so systemd restarts the new version.
-func (s *MasterService) SelfUpdateMaster(actorID uint, actorName, tag string, useMirror *bool, mirrorURL, ip string) (*SyncResult, error) {
+func (s *MasterService) SelfUpdateMaster(actorID uint, actorName, tag string, useMirror *bool, mirrorURL string, proxyURL *string, ip string) (*SyncResult, error) {
 	s.updateMu.Lock()
 	defer s.updateMu.Unlock()
 
-	res, err := s.syncReleaseBinariesLocked(tag, useMirror, mirrorURL)
+	res, err := s.syncReleaseBinariesLocked(tag, useMirror, mirrorURL, proxyURL)
 	if err != nil {
 		return nil, err
 	}
@@ -377,7 +438,7 @@ func (s *MasterService) TriggerNodeOTAUpdate(actorID uint, actorName string, nod
 	assetPath := filepath.Join(s.DownloadsDir, assetName)
 	sumsPath := filepath.Join(s.DownloadsDir, "SHA256SUMS")
 	if _, err := os.Stat(assetPath); err != nil {
-		if _, syncErr := s.SyncReleaseBinaries("", nil, ""); syncErr != nil {
+		if _, syncErr := s.SyncReleaseBinaries("", nil, "", nil); syncErr != nil {
 			return nil, fmt.Errorf("local downloads cache missing %s and auto-sync failed: %w", assetName, syncErr)
 		}
 	}
@@ -397,7 +458,7 @@ func (s *MasterService) TriggerNodeOTAUpdate(actorID uint, actorName string, nod
 
 	cfg, _ := s.Store.GetSettings()
 	targetVer := version.Version
-	repo, useMirror, mirror := s.resolveMirrorOptions(nil, "")
+	repo, useMirror, mirror, _ := s.resolveUpdateOptions(nil, "", nil)
 	if cfg != nil {
 		if cfg.SyncedVersion != "" {
 			targetVer = cfg.SyncedVersion
@@ -474,9 +535,12 @@ func isSafeDownloadName(name string) bool {
 	return true
 }
 
-func httpDownloadBytes(url string, timeout time.Duration) ([]byte, error) {
-	c := &http.Client{Timeout: timeout}
-	req, _ := http.NewRequest(http.MethodGet, url, nil)
+func httpDownloadBytes(rawURL, proxyURL string, timeout time.Duration) ([]byte, error) {
+	c, err := newUpdateHTTPClient(timeout, proxyURL, false)
+	if err != nil {
+		return nil, err
+	}
+	req, _ := http.NewRequest(http.MethodGet, rawURL, nil)
 	req.Header.Set("User-Agent", "MoFRP-Master/"+version.Version)
 	resp, err := c.Do(req)
 	if err != nil {
@@ -484,14 +548,17 @@ func httpDownloadBytes(url string, timeout time.Duration) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
+		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 }
 
-func httpDownloadFile(url, dst string, timeout time.Duration) error {
-	c := &http.Client{Timeout: timeout}
-	req, _ := http.NewRequest(http.MethodGet, url, nil)
+func httpDownloadFile(rawURL, dst, proxyURL string, timeout time.Duration) error {
+	c, err := newUpdateHTTPClient(timeout, proxyURL, false)
+	if err != nil {
+		return err
+	}
+	req, _ := http.NewRequest(http.MethodGet, rawURL, nil)
 	req.Header.Set("User-Agent", "MoFRP-Master/"+version.Version)
 	resp, err := c.Do(req)
 	if err != nil {
@@ -499,7 +566,7 @@ func httpDownloadFile(url, dst string, timeout time.Duration) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
+		return fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
 	}
 	f, err := os.Create(dst)
 	if err != nil {
