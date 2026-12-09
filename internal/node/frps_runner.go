@@ -32,6 +32,8 @@ type FrpsRunner struct {
 	svr              *server.Service
 	cancel           context.CancelFunc
 	baselines        map[string]trafficBaseline
+	frpsStatus       string
+	frpsError        string
 }
 
 func NewFrpsRunner(bridge *PluginBridge) *FrpsRunner {
@@ -39,7 +41,17 @@ func NewFrpsRunner(bridge *PluginBridge) *FrpsRunner {
 		bridge:     bridge,
 		httpsProxy: NewHTTPSProxy(),
 		baselines:  make(map[string]trafficBaseline),
+		frpsStatus: "stopped",
 	}
+}
+
+func (r *FrpsRunner) HealthStatus() (string, string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.frpsStatus == "" {
+		return "stopped", ""
+	}
+	return r.frpsStatus, r.frpsError
 }
 
 // ApplyConfig starts or smoothly reloads the in-memory frp/server when Master pushes a new config hash.
@@ -54,12 +66,23 @@ func (r *FrpsRunner) ApplyConfig(cfg protocol.NodeConfigPayload) error {
 		if wantAutoHTTPS {
 			if err := r.httpsProxy.StartOrUpdate(fmt.Sprintf(":%d", cfg.VhostHTTPSPort), r.internalHTTPPort, cfg.TLSCertPEM, cfg.TLSKeyPEM, cfg.CertFingerprint); err != nil {
 				log.Printf("[node] update Auto-HTTPS proxy failed: %v", err)
+				r.frpsStatus = "error"
+				r.frpsError = fmt.Sprintf("Auto-HTTPS 端口 %d 启动失败: %v", cfg.VhostHTTPSPort, err)
 				return err
 			}
 		} else {
 			r.httpsProxy.Close()
 		}
+		r.frpsStatus = "running"
+		r.frpsError = ""
 		return nil
+	}
+
+	fail := func(err error) error {
+		r.frpsStatus = "error"
+		r.frpsError = err.Error()
+		r.configHash = ""
+		return err
 	}
 
 	// Stop previous instance if reloading
@@ -75,21 +98,29 @@ func (r *FrpsRunner) ApplyConfig(cfg protocol.NodeConfigPayload) error {
 
 	allowPorts, err := types.NewPortsRangeSliceFromString(cfg.AllowPorts)
 	if err != nil {
-		return fmt.Errorf("invalid allow_ports %q: %w", cfg.AllowPorts, err)
+		return fail(fmt.Errorf("invalid allow_ports %q: %w", cfg.AllowPorts, err))
 	}
 
 	frpsHTTPPort := cfg.VhostHTTPPort
 	frpsHTTPSPort := cfg.VhostHTTPSPort
+	autoHTTPSPort := 0
 	if wantAutoHTTPS {
 		// Node's in-memory HTTPSProxy takes over VhostHTTPSPort and forwards decrypted HTTP to frps VhostHTTPPort.
+		autoHTTPSPort = cfg.VhostHTTPSPort
 		frpsHTTPSPort = 0
 		if frpsHTTPPort == 0 {
 			p, err := pickFreeLocalPort()
 			if err != nil {
-				return fmt.Errorf("pick internal http port for auto-https: %w", err)
+				return fail(fmt.Errorf("pick internal http port for auto-https: %w", err))
 			}
 			frpsHTTPPort = p
 		}
+	}
+
+	// Pre-check all configured listening ports BEFORE calling frp/server.NewService so a conflict
+	// (e.g. nginx occupying :80) never leaks an orphaned :7000 listener inside frps.
+	if err := precheckBindPorts("0.0.0.0", cfg.BindPort, frpsHTTPPort, frpsHTTPSPort, autoHTTPSPort); err != nil {
+		return fail(err)
 	}
 
 	detailedErr := true
@@ -115,12 +146,12 @@ func (r *FrpsRunner) ApplyConfig(cfg protocol.NodeConfigPayload) error {
 		},
 	}
 	if err := frpCfg.Complete(); err != nil {
-		return fmt.Errorf("complete frps config: %w", err)
+		return fail(fmt.Errorf("complete frps config: %w", err))
 	}
 
 	svr, err := server.NewService(frpCfg)
 	if err != nil {
-		return fmt.Errorf("create frp server service: %w", err)
+		return fail(fmt.Errorf("create frp server service: %w", err))
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -139,8 +170,32 @@ func (r *FrpsRunner) ApplyConfig(cfg protocol.NodeConfigPayload) error {
 	if wantAutoHTTPS {
 		if err := r.httpsProxy.StartOrUpdate(fmt.Sprintf(":%d", cfg.VhostHTTPSPort), frpsHTTPPort, cfg.TLSCertPEM, cfg.TLSKeyPEM, cfg.CertFingerprint); err != nil {
 			log.Printf("[node] start Auto-HTTPS proxy failed: %v", err)
-			return err
+			return fail(fmt.Errorf("Auto-HTTPS 端口 %d 启动失败: %w", cfg.VhostHTTPSPort, err))
 		}
+	}
+	r.frpsStatus = "running"
+	r.frpsError = ""
+	return nil
+}
+
+func precheckBindPorts(bindAddr string, ports ...int) error {
+	seen := make(map[int]bool, len(ports))
+	opened := make([]net.Listener, 0, len(ports))
+	defer func() {
+		for _, ln := range opened {
+			_ = ln.Close()
+		}
+	}()
+	for _, p := range ports {
+		if p <= 0 || seen[p] {
+			continue
+		}
+		seen[p] = true
+		ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", bindAddr, p))
+		if err != nil {
+			return fmt.Errorf("端口 %d 已被占用或无法监听: %w", p, err)
+		}
+		opened = append(opened, ln)
 	}
 	return nil
 }
@@ -215,4 +270,6 @@ func (r *FrpsRunner) Close() {
 		_ = r.svr.Close()
 		r.svr = nil
 	}
+	r.frpsStatus = "stopped"
+	r.frpsError = ""
 }

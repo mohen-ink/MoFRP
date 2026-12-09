@@ -17,6 +17,7 @@ import (
 	"mofrp/internal/master/hub"
 	"mofrp/internal/master/store"
 	"mofrp/pkg/crypto"
+	"mofrp/pkg/protocol"
 )
 
 var (
@@ -76,6 +77,11 @@ func NewMasterService(st *store.Store, h *hub.Hub, jwtSecret string) *MasterServ
 				"status":         store.NodeStatusOffline,
 				"active_conns":   0,
 				"active_proxies": 0,
+				"frps_status":    "",
+				"frps_error":     "",
+				"cpu_percent":    0,
+				"net_rx_bps":     0,
+				"net_tx_bps":     0,
 			})
 			st.DB.Model(&store.Tunnel{}).Where("node_id = ?", nodeID).Updates(map[string]any{
 				"run_status": store.TunnelRunStopped,
@@ -128,6 +134,28 @@ func (s *MasterService) SetDownloadsDir(dir string) {
 
 func (s *MasterService) SetSelfRestartFunc(fn func()) {
 	s.selfRestartFn = fn
+}
+
+// FetchNodeLogs queries an online mofrp-node for its recent in-memory runtime logs over WS RPC.
+func (s *MasterService) FetchNodeLogs(nodeID uint, limit int) ([]protocol.NodeLogEntry, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	var node store.Node
+	if err := s.Store.DB.First(&node, nodeID).Error; err != nil {
+		return nil, ErrNotFound
+	}
+	if !s.Hub.IsNodeOnline(node.ID) {
+		return nil, fmt.Errorf("%w: node %q is offline", ErrBadRequest, node.Name)
+	}
+	var resp protocol.ReqNodeLogsResp
+	if err := s.Hub.CallNodeRPC(node.ID, protocol.TypeReqNodeLogs, protocol.ReqNodeLogsReq{Limit: limit}, &resp); err != nil {
+		return nil, err
+	}
+	if resp.Logs == nil {
+		return []protocol.NodeLogEntry{}, nil
+	}
+	return resp.Logs, nil
 }
 
 // --- JWT & Auth ---

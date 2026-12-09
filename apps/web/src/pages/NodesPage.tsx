@@ -1,6 +1,18 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Plus, Pencil, Trash2, KeyRound, Terminal, RefreshCw, ArrowUpCircle, ShieldCheck } from 'lucide-react';
-import { formatTime, type Node } from '@mofrp/shared';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Plus,
+  Pencil,
+  Trash2,
+  KeyRound,
+  Terminal,
+  RefreshCw,
+  ArrowUpCircle,
+  ShieldCheck,
+  AlertTriangle,
+  Activity,
+  ScrollText,
+} from 'lucide-react';
+import { formatBytes, formatTime, type Node, type NodeLogEntry } from '@mofrp/shared';
 import { useAuth } from '../context/AuthContext';
 import {
   Button,
@@ -25,6 +37,14 @@ export function NodesPage() {
   const [syncedVersion, setSyncedVersion] = useState('');
   const [masterVersion, setMasterVersion] = useState('');
   const [updatingNodeId, setUpdatingNodeId] = useState<number | null>(null);
+
+  // Admin Node Log Viewer modal state
+  const [logModalNode, setLogModalNode] = useState<Node | null>(null);
+  const [nodeLogs, setNodeLogs] = useState<NodeLogEntry[]>([]);
+  const [loadingLogs, setLoadingLogs] = useState(false);
+  const [logErr, setLogErr] = useState('');
+  const [autoRefreshLogs, setAutoRefreshLogs] = useState(true);
+  const logsBottomRef = useRef<HTMLDivElement | null>(null);
 
   const [form, setForm] = useState({
     name: '',
@@ -74,6 +94,47 @@ export function NodesPage() {
     }, 2500);
     return () => window.clearInterval(timer);
   }, [hasActiveOTA, load]);
+
+  const fetchNodeLogs = useCallback(
+    async (nodeId: number, silent = false) => {
+      if (!silent) setLoadingLogs(true);
+      setLogErr('');
+      try {
+        const res = await api.getNodeLogs(nodeId, 250);
+        setNodeLogs(res.logs || []);
+      } catch (e: any) {
+        setLogErr(e?.message || '获取节点日志失败');
+      } finally {
+        if (!silent) setLoadingLogs(false);
+      }
+    },
+    [api]
+  );
+
+  useEffect(() => {
+    if (!logModalNode) return;
+    fetchNodeLogs(logModalNode.id, false);
+    if (!autoRefreshLogs) return;
+    const timer = window.setInterval(() => {
+      fetchNodeLogs(logModalNode.id, true);
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [logModalNode, autoRefreshLogs, fetchNodeLogs]);
+
+  useEffect(() => {
+    if (logModalNode && nodeLogs.length > 0) {
+      logsBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [logModalNode, nodeLogs.length]);
+
+  // Periodic health telemetry refresh for admins
+  useEffect(() => {
+    if (!isAdmin) return;
+    const timer = window.setInterval(() => {
+      load();
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [isAdmin, load]);
 
   const openCreate = () => {
     setEditing(null);
@@ -211,8 +272,20 @@ export function NodesPage() {
                     <h3 className="text-sm font-semibold text-[var(--text-primary)]">{n.name}</h3>
                     <span className="font-mono-num text-[11px] text-[var(--text-muted)]">#{n.id}</span>
                     <StatusBadge
-                      status={n.status === 'online' ? 'ok' : 'muted'}
-                      label={n.status === 'online' ? '在线' : '离线'}
+                      status={
+                        n.status !== 'online'
+                          ? 'muted'
+                          : n.frps_status === 'error'
+                          ? 'err'
+                          : 'ok'
+                      }
+                      label={
+                        n.status !== 'online'
+                          ? '离线'
+                          : n.frps_status === 'error'
+                          ? '服务异常'
+                          : '在线'
+                      }
                     />
                     {n.version && (
                       <span className="px-1.5 py-0.5 rounded text-[10px] font-mono-num bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
@@ -233,6 +306,16 @@ export function NodesPage() {
                   {n.update_status && (
                     <div className="mt-1.5 text-[11px] font-mono-num text-[var(--status-warn)]">
                       OTA [{n.update_status}]: {n.update_message}
+                    </div>
+                  )}
+                  {n.status === 'online' && n.frps_status === 'error' && (
+                    <div className="mt-2 px-2.5 py-2 rounded-lg text-xs bg-[var(--status-err-bg)] text-[var(--status-err)] flex items-start gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span className="break-all font-mono-num text-[11px]">
+                        {isAdmin && n.frps_error
+                          ? `FRP 服务启动异常：${n.frps_error}`
+                          : '节点 FRP 服务当前异常，请联系管理员检查节点配置与端口占用'}
+                      </span>
                     </div>
                   )}
                 </div>
@@ -258,6 +341,21 @@ export function NodesPage() {
                         </Button>
                       );
                     })()}
+                    {n.status === 'online' && (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        onClick={() => {
+                          setNodeLogs([]);
+                          setLogErr('');
+                          setAutoRefreshLogs(true);
+                          setLogModalNode(n);
+                        }}
+                        title="查看节点实时日志"
+                      >
+                        <ScrollText className="w-3.5 h-3.5" />
+                      </Button>
+                    )}
                     <Button variant="ghost" size="icon" onClick={() => handleResetSecret(n)} title="重置密钥并查看一键部署命令">
                       <KeyRound className="w-3.5 h-3.5" />
                     </Button>
@@ -295,6 +393,55 @@ export function NodesPage() {
                   </div>
                 </div>
               </div>
+
+              {isAdmin && n.status === 'online' && (
+                <div className="p-3 rounded-lg bg-[var(--bg-subtle)]/70 border border-[var(--border-subtle)] space-y-2.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-secondary)]">
+                      <Activity className="w-3.5 h-3.5" />
+                      服务器健康状态
+                    </span>
+                    <span className="font-mono-num text-[var(--text-muted)]">
+                      {n.uptime_seconds ? `运行 ${formatUptime(n.uptime_seconds)}` : '等待心跳采样'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-3">
+                    <HealthBar
+                      label="CPU"
+                      percent={n.cpu_percent || 0}
+                      detail={n.cpu_cores ? `${(n.cpu_percent || 0).toFixed(1)}% · ${n.cpu_cores}C` : `${(n.cpu_percent || 0).toFixed(1)}%`}
+                    />
+                    <HealthBar
+                      label="内存"
+                      percent={n.mem_percent || 0}
+                      detail={
+                        n.mem_total_bytes
+                          ? `${formatBytes(n.mem_used_bytes || 0)} / ${formatBytes(n.mem_total_bytes)}`
+                          : '—'
+                      }
+                    />
+                    <HealthBar
+                      label="磁盘 /"
+                      percent={n.disk_percent || 0}
+                      detail={
+                        n.disk_total_bytes
+                          ? `${formatBytes(n.disk_used_bytes || 0)} / ${formatBytes(n.disk_total_bytes)}`
+                          : '—'
+                      }
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-mono-num text-[var(--text-muted)] pt-1 border-t border-[var(--border-subtle)]/70 flex-wrap">
+                    <span>
+                      Load {(n.load_1 || 0).toFixed(2)} / {(n.load_5 || 0).toFixed(2)} / {(n.load_15 || 0).toFixed(2)}
+                    </span>
+                    <span>
+                      ↓ {formatBytes(n.net_rx_bps || 0)}/s · ↑ {formatBytes(n.net_tx_bps || 0)}/s
+                    </span>
+                  </div>
+                </div>
+              )}
 
               <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] pt-2 border-t border-[var(--border-subtle)] font-mono-num">
                 <span>
@@ -463,6 +610,115 @@ export function NodesPage() {
           </div>
         )}
       </Modal>
+
+      {/* Admin Node Live Log Viewer Modal */}
+      <Modal
+        open={!!logModalNode}
+        title={logModalNode ? `节点运行日志 · ${logModalNode.name} (#${logModalNode.id})` : '节点运行日志'}
+        onClose={() => setLogModalNode(null)}
+        width="max-w-3xl"
+      >
+        {logModalNode && (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-3 text-xs text-[var(--text-secondary)]">
+                <span>共 {nodeLogs.length} 条</span>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={autoRefreshLogs}
+                    onChange={(e) => setAutoRefreshLogs(e.target.checked)}
+                    className="rounded cursor-pointer"
+                  />
+                  <span>自动刷新 (3s)</span>
+                </label>
+              </div>
+              <div className="flex items-center gap-2">
+                <CopyButton
+                  text={nodeLogs.map((l) => `${l.time} [${l.level.toUpperCase()}] ${l.message}`).join('\n')}
+                  label="复制日志"
+                />
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => fetchNodeLogs(logModalNode.id, false)}
+                  disabled={loadingLogs}
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingLogs ? 'animate-spin' : ''}`} />
+                  刷新
+                </Button>
+              </div>
+            </div>
+
+            {logErr && (
+              <div className="px-3 py-2 rounded-lg text-xs bg-[var(--status-err-bg)] text-[var(--status-err)]">
+                {logErr}
+              </div>
+            )}
+
+            <div className="h-[420px] overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 font-mono-num text-[11px] space-y-1">
+              {loadingLogs && nodeLogs.length === 0 ? (
+                <div className="text-[var(--text-muted)]">正在拉取节点日志...</div>
+              ) : nodeLogs.length === 0 ? (
+                <div className="text-[var(--text-muted)]">暂无日志输出（旧版节点需先一键更新至最新版才支持在线查看日志）</div>
+              ) : (
+                nodeLogs.map((l, idx) => (
+                  <div key={`${l.ts}-${idx}`} className="flex gap-2 leading-relaxed">
+                    <span className="text-[var(--text-muted)] shrink-0">{l.time}</span>
+                    <span
+                      className={`uppercase shrink-0 w-10 ${
+                        l.level === 'error'
+                          ? 'text-[var(--status-err)]'
+                          : l.level === 'warn'
+                          ? 'text-[var(--status-warn)]'
+                          : 'text-[var(--status-ok)]'
+                      }`}
+                    >
+                      {l.level}
+                    </span>
+                    <span className="text-[var(--text-primary)] break-all whitespace-pre-wrap">{l.message}</span>
+                  </div>
+                ))
+              )}
+              <div ref={logsBottomRef} />
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
+}
+
+function HealthBar({ label, percent, detail }: { label: string; percent: number; detail: string }) {
+  const clamped = Math.max(0, Math.min(100, percent));
+  const barColor =
+    clamped >= 85
+      ? 'bg-[var(--status-err)]'
+      : clamped >= 70
+      ? 'bg-[var(--status-warn)]'
+      : 'bg-[var(--status-ok)]';
+
+  return (
+    <div className="space-y-1 min-w-0">
+      <div className="flex items-center justify-between text-[11px]">
+        <span className="text-[var(--text-secondary)]">{label}</span>
+        <span className="font-mono-num text-[var(--text-primary)]">{clamped.toFixed(0)}%</span>
+      </div>
+      <div className="h-1.5 w-full rounded-full bg-black/10 dark:bg-white/10 overflow-hidden">
+        <div className={`h-full rounded-full transition-all ${barColor}`} style={{ width: `${clamped}%` }} />
+      </div>
+      <div className="text-[10px] font-mono-num text-[var(--text-muted)] truncate" title={detail}>
+        {detail}
+      </div>
+    </div>
+  );
+}
+
+function formatUptime(sec: number): string {
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (d > 0) return `${d}天 ${h}时`;
+  if (h > 0) return `${h}时 ${m}分`;
+  return `${Math.max(1, m)}分`;
 }

@@ -96,6 +96,37 @@ func TestEndToEndMasterNodeClient(t *testing.T) {
 		t.Fatal("node failed to come online")
 	}
 
+	// Verify node immediately reported frps_status=running and host cpu_cores, and Master->Node log RPC works
+	var storedNode store.Node
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st.DB.First(&storedNode, nd.ID)
+		if storedNode.FrpsStatus == "running" && storedNode.CPUCores > 0 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if storedNode.FrpsStatus != "running" || storedNode.CPUCores <= 0 {
+		t.Fatalf("expected node frps_status=running & cpu_cores>0, got status=%q err=%q cores=%d",
+			storedNode.FrpsStatus, storedNode.FrpsError, storedNode.CPUCores)
+	}
+
+	nodeAgent.Logs.Append("info", "e2e-log-sentinel")
+	nodeLogs, err := svc.FetchNodeLogs(nd.ID, 50)
+	if err != nil {
+		t.Fatalf("FetchNodeLogs RPC failed: %v", err)
+	}
+	foundSentinel := false
+	for _, entry := range nodeLogs {
+		if strings.Contains(entry.Message, "e2e-log-sentinel") {
+			foundSentinel = true
+			break
+		}
+	}
+	if !foundSentinel {
+		t.Fatalf("FetchNodeLogs did not return expected log sentinel; got %d entries", len(nodeLogs))
+	}
+
 	// 4. Start local backend HTTP service behind the client
 	localBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("MOFRP_E2E_OK:" + r.Host))

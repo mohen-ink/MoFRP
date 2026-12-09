@@ -22,6 +22,8 @@ func main() {
 		log.Fatalf("[node] --node-id and --secret are required (generate them in the Master Web Console)")
 	}
 
+	node.InstallGlobalLogCapture(node.DefaultLogBuffer())
+
 	agent, err := node.NewAgent(*masterURL, *nodeID, *secret)
 	if err != nil {
 		log.Fatalf("[node] init failed: %v", err)

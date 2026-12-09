@@ -7,6 +7,7 @@ import type {
   DownloadItem,
   InviteCode,
   Node,
+  NodeLogEntry,
   SyncResult,
   SystemSettings,
   SystemVersionInfo,
@@ -122,6 +123,10 @@ export class ApiClient {
       `/api/nodes/${id}/update`,
       { method: 'POST' }
     );
+  }
+
+  getNodeLogs(id: number, lines = 200) {
+    return this.request<{ logs: NodeLogEntry[] }>(`/api/nodes/${id}/logs?lines=${lines}`);
   }
 
   getNodePermissions(id: number) {

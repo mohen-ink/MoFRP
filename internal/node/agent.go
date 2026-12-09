@@ -26,8 +26,10 @@ type Agent struct {
 	NodeID    uint
 	Secret    string
 
-	bridge *PluginBridge
-	runner *FrpsRunner
+	bridge  *PluginBridge
+	runner  *FrpsRunner
+	metrics *SystemMetricsCollector
+	Logs    *NodeLogBuffer
 
 	connMu   sync.Mutex
 	conn     *websocket.Conn
@@ -45,6 +47,8 @@ func NewAgent(masterURL string, nodeID uint, secret string) (*Agent, error) {
 		NodeID:    nodeID,
 		Secret:    secret,
 		pending:   make(map[string]chan protocol.RPCReply),
+		metrics:   NewSystemMetricsCollector(),
+		Logs:      DefaultLogBuffer(),
 	}
 	bridge, err := NewPluginBridge(a)
 	if err != nil {
@@ -178,7 +182,14 @@ func (a *Agent) connectAndServe(ctx context.Context, requestRestart func()) erro
 				if err := a.runner.ApplyConfig(cfg); err != nil {
 					log.Printf("[node] apply pushed frps config failed: %v", err)
 				}
+				// Immediately report updated frps health & error state to Master
+				a.sendHeartbeat()
 			}
+		case protocol.TypeReqNodeLogs:
+			var req protocol.ReqNodeLogsReq
+			_ = json.Unmarshal(env.Payload, &req)
+			logs := a.Logs.Tail(req.Limit)
+			_ = a.replyRPC(env.ReqID, true, "", protocol.ReqNodeLogsResp{Logs: logs})
 		case protocol.TypeKickClient:
 			var p protocol.KickClientPayload
 			if json.Unmarshal(env.Payload, &p) == nil {
@@ -208,11 +219,7 @@ func (a *Agent) metricsLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			deltas, totalConns, activeProxies := a.runner.CollectTrafficDeltas()
-			_ = a.SendEvent(protocol.TypeNodeHeartbeat, protocol.NodeHeartbeatPayload{
-				ActiveConns: totalConns,
-				ActiveProxy: activeProxies,
-			})
+			deltas := a.sendHeartbeat()
 			if len(deltas) > 0 {
 				_ = a.SendEvent(protocol.TypeTrafficReport, protocol.TrafficReportPayload{
 					NodeID:  a.NodeID,
@@ -221,6 +228,52 @@ func (a *Agent) metricsLoop(ctx context.Context) {
 			}
 		}
 	}
+}
+
+func (a *Agent) sendHeartbeat() []protocol.ProxyTrafficDelta {
+	deltas, totalConns, activeProxies := a.runner.CollectTrafficDeltas()
+	frpsStatus, frpsErr := a.runner.HealthStatus()
+	health := a.metrics.Sample()
+	_ = a.SendEvent(protocol.TypeNodeHeartbeat, protocol.NodeHeartbeatPayload{
+		ActiveConns: totalConns,
+		ActiveProxy: activeProxies,
+		FrpsStatus:  frpsStatus,
+		FrpsError:   frpsErr,
+		Health:      health,
+	})
+	return deltas
+}
+
+func (a *Agent) replyRPC(reqID string, ok bool, errMsg string, data any) error {
+	if reqID == "" {
+		return nil
+	}
+	a.connMu.Lock()
+	conn := a.conn
+	a.connMu.Unlock()
+	if conn == nil {
+		return errors.New("master ws not connected")
+	}
+	var raw json.RawMessage
+	if data != nil {
+		b, err := json.Marshal(data)
+		if err != nil {
+			return err
+		}
+		raw = b
+	}
+	env, err := protocol.NewEnvelope(protocol.TypeRPCReply, reqID, protocol.RPCReply{
+		OK:    ok,
+		Error: errMsg,
+		Data:  raw,
+	})
+	if err != nil {
+		return err
+	}
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	return conn.WriteJSON(env)
 }
 
 func (a *Agent) SendEvent(msgType string, payload any) error {

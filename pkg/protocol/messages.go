@@ -50,6 +50,7 @@ const (
 	TypeKickProxy        = "kick_proxy"
 	TypeNodeSelfUpdate   = "node_self_update"
 	TypeNodeUpdateStatus = "node_update_status"
+	TypeReqNodeLogs      = "req_node_logs"
 
 	// Client <-> Master
 	TypeClientHello        = "client_hello"
@@ -80,10 +81,49 @@ type NodeHelloPayload struct {
 	OSArch  string `json:"os_arch"`
 }
 
-// NodeHeartbeatPayload reports node liveness and basic stats.
+// NodeHealthMetrics carries host system health telemetry sampled on mofrp-node.
+type NodeHealthMetrics struct {
+	CPUPercent     float64 `json:"cpu_percent"`
+	CPUCores       int     `json:"cpu_cores"`
+	MemUsedBytes   uint64  `json:"mem_used_bytes"`
+	MemTotalBytes  uint64  `json:"mem_total_bytes"`
+	MemPercent     float64 `json:"mem_percent"`
+	DiskUsedBytes  uint64  `json:"disk_used_bytes"`
+	DiskTotalBytes uint64  `json:"disk_total_bytes"`
+	DiskPercent    float64 `json:"disk_percent"`
+	Load1          float64 `json:"load_1"`
+	Load5          float64 `json:"load_5"`
+	Load15         float64 `json:"load_15"`
+	UptimeSeconds  uint64  `json:"uptime_seconds"`
+	NetRxBps       uint64  `json:"net_rx_bps"`
+	NetTxBps       uint64  `json:"net_tx_bps"`
+}
+
+// NodeHeartbeatPayload reports node liveness, frps service status, and host system health.
 type NodeHeartbeatPayload struct {
-	ActiveConns int `json:"active_conns"`
-	ActiveProxy int `json:"active_proxy"`
+	ActiveConns int                `json:"active_conns"`
+	ActiveProxy int                `json:"active_proxy"`
+	FrpsStatus  string             `json:"frps_status,omitempty"` // running | error | stopped
+	FrpsError   string             `json:"frps_error,omitempty"`
+	Health      *NodeHealthMetrics `json:"health,omitempty"`
+}
+
+// NodeLogEntry represents a single captured runtime log line from mofrp-node / embedded frps.
+type NodeLogEntry struct {
+	TS      int64  `json:"ts"`
+	Time    string `json:"time"`
+	Level   string `json:"level"`
+	Message string `json:"message"`
+}
+
+// ReqNodeLogsReq requests recent runtime logs from an online node (Master -> Node RPC).
+type ReqNodeLogsReq struct {
+	Limit int `json:"limit"`
+}
+
+// ReqNodeLogsResp returns recent runtime logs captured on the node.
+type ReqNodeLogsResp struct {
+	Logs []NodeLogEntry `json:"logs"`
 }
 
 // NodeConfigPayload is pushed by Master to configure/reload in-memory frp/server.

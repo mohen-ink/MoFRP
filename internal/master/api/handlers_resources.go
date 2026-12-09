@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -13,12 +14,36 @@ import (
 
 // --- Nodes ---
 
+func sanitizeNodeForUser(u *store.User, n *store.Node) {
+	if u != nil && u.Role == store.RoleAdmin {
+		return
+	}
+	n.FrpsError = ""
+	n.CPUPercent = 0
+	n.CPUCores = 0
+	n.MemUsedBytes = 0
+	n.MemTotalBytes = 0
+	n.MemPercent = 0
+	n.DiskUsedBytes = 0
+	n.DiskTotalBytes = 0
+	n.DiskPercent = 0
+	n.Load1 = 0
+	n.Load5 = 0
+	n.Load15 = 0
+	n.UptimeSeconds = 0
+	n.NetRxBps = 0
+	n.NetTxBps = 0
+}
+
 func (s *Server) handleListNodes(c *gin.Context) {
 	u := currentUser(c)
 	nodes, err := s.Svc.ListAccessibleNodes(u)
 	if err != nil {
 		writeServiceError(c, err)
 		return
+	}
+	for i := range nodes {
+		sanitizeNodeForUser(u, &nodes[i])
 	}
 	c.JSON(http.StatusOK, gin.H{"nodes": nodes})
 }
@@ -38,7 +63,27 @@ func (s *Server) handleGetNode(c *gin.Context) {
 		writeServiceError(c, service.ErrForbidden)
 		return
 	}
+	sanitizeNodeForUser(u, &node)
 	c.JSON(http.StatusOK, gin.H{"node": node})
+}
+
+func (s *Server) handleGetNodeLogs(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	limit := 200
+	if raw := strings.TrimSpace(c.Query("lines")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	logs, err := s.Svc.FetchNodeLogs(id, limit)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"logs": logs})
 }
 
 func (s *Server) handleCreateNode(c *gin.Context) {

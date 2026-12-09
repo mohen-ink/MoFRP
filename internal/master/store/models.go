@@ -102,6 +102,22 @@ type Node struct {
 	OSArch         string     `gorm:"size:32" json:"os_arch"`
 	ActiveConns    int        `gorm:"not null;default:0" json:"active_conns"`
 	ActiveProxies  int        `gorm:"not null;default:0" json:"active_proxies"`
+	FrpsStatus     string     `gorm:"size:16;not null;default:''" json:"frps_status"`
+	FrpsError      string     `gorm:"size:512;not null;default:''" json:"frps_error"`
+	CPUPercent     float64    `gorm:"not null;default:0" json:"cpu_percent"`
+	CPUCores       int        `gorm:"not null;default:0" json:"cpu_cores"`
+	MemUsedBytes   uint64     `gorm:"not null;default:0" json:"mem_used_bytes"`
+	MemTotalBytes  uint64     `gorm:"not null;default:0" json:"mem_total_bytes"`
+	MemPercent     float64    `gorm:"not null;default:0" json:"mem_percent"`
+	DiskUsedBytes  uint64     `gorm:"not null;default:0" json:"disk_used_bytes"`
+	DiskTotalBytes uint64     `gorm:"not null;default:0" json:"disk_total_bytes"`
+	DiskPercent    float64    `gorm:"not null;default:0" json:"disk_percent"`
+	Load1          float64    `gorm:"not null;default:0" json:"load_1"`
+	Load5          float64    `gorm:"not null;default:0" json:"load_5"`
+	Load15         float64    `gorm:"not null;default:0" json:"load_15"`
+	UptimeSeconds  uint64     `gorm:"not null;default:0" json:"uptime_seconds"`
+	NetRxBps       uint64     `gorm:"not null;default:0" json:"net_rx_bps"`
+	NetTxBps       uint64     `gorm:"not null;default:0" json:"net_tx_bps"`
 	UpdateStatus   string     `gorm:"size:32" json:"update_status"`
 	UpdateMessage  string     `gorm:"size:255" json:"update_message"`
 	LastSeenAt     *time.Time `json:"last_seen_at"`

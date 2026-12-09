@@ -28,9 +28,32 @@ export interface Node {
   os_arch: string;
   active_conns: number;
   active_proxies: number;
+  frps_status?: string;
+  frps_error?: string;
+  cpu_percent?: number;
+  cpu_cores?: number;
+  mem_used_bytes?: number;
+  mem_total_bytes?: number;
+  mem_percent?: number;
+  disk_used_bytes?: number;
+  disk_total_bytes?: number;
+  disk_percent?: number;
+  load_1?: number;
+  load_5?: number;
+  load_15?: number;
+  uptime_seconds?: number;
+  net_rx_bps?: number;
+  net_tx_bps?: number;
   update_status?: string;
   update_message?: string;
   last_seen_at?: string;
+}
+
+export interface NodeLogEntry {
+  ts: number;
+  time: string;
+  level: 'info' | 'warn' | 'error' | string;
+  message: string;
 }
 
 export interface Client {

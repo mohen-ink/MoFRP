@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -86,6 +87,10 @@ type Hub struct {
 	graceTimers    map[uint]*time.Timer
 	activeSessions map[uint]map[uint]string // clientID -> (nodeID -> runID)
 	syncRev        int64
+
+	rpcMu      sync.Mutex
+	nodeRPCs   map[string]chan protocol.RPCReply
+	nodeRPCSeq atomic.Uint64
 }
 
 func NewHub(tokenSecret string, gracePeriod time.Duration) *Hub {
@@ -100,6 +105,7 @@ func NewHub(tokenSecret string, gracePeriod time.Duration) *Hub {
 		uiPeers:        make(map[*wsPeer]uint),
 		graceTimers:    make(map[uint]*time.Timer),
 		activeSessions: make(map[uint]map[uint]string),
+		nodeRPCs:       make(map[string]chan protocol.RPCReply),
 	}
 }
 
@@ -165,6 +171,66 @@ func (h *Hub) SendToNode(nodeID uint, msgType string, payload any) error {
 		return err
 	}
 	return peer.Send(env)
+}
+
+// CallNodeRPC sends a request over the Node WebSocket and awaits a matching TypeRPCReply.
+func (h *Hub) CallNodeRPC(nodeID uint, msgType string, payload any, out any) error {
+	h.mu.RLock()
+	peer, ok := h.nodes[nodeID]
+	h.mu.RUnlock()
+	if !ok {
+		return ErrNodeOffline
+	}
+
+	reqID := fmt.Sprintf("m%d", h.nodeRPCSeq.Add(1))
+	ch := make(chan protocol.RPCReply, 1)
+	h.rpcMu.Lock()
+	h.nodeRPCs[reqID] = ch
+	h.rpcMu.Unlock()
+	defer func() {
+		h.rpcMu.Lock()
+		delete(h.nodeRPCs, reqID)
+		h.rpcMu.Unlock()
+	}()
+
+	env, err := protocol.NewEnvelope(msgType, reqID, payload)
+	if err != nil {
+		return err
+	}
+	if err := peer.Send(env); err != nil {
+		return err
+	}
+
+	select {
+	case rep := <-ch:
+		if !rep.OK {
+			return errors.New(rep.Error)
+		}
+		if out != nil && len(rep.Data) > 0 {
+			return json.Unmarshal(rep.Data, out)
+		}
+		return nil
+	case <-peer.closed:
+		return ErrNodeOffline
+	case <-time.After(6 * time.Second):
+		return ErrRPCTimeout
+	}
+}
+
+// DeliverNodeReply routes a TypeRPCReply received from a Node back to the waiting CallNodeRPC caller.
+func (h *Hub) DeliverNodeReply(reqID string, rep protocol.RPCReply) {
+	if reqID == "" {
+		return
+	}
+	h.rpcMu.Lock()
+	ch, ok := h.nodeRPCs[reqID]
+	h.rpcMu.Unlock()
+	if ok {
+		select {
+		case ch <- rep:
+		default:
+		}
+	}
 }
 
 func (h *Hub) ReplyToPeer(peer *wsPeer, reqID string, ok bool, errMsg string, data any) error {

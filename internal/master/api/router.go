@@ -88,6 +88,7 @@ func (s *Server) Engine() *gin.Engine {
 			admin.DELETE("/nodes/:id", s.handleDeleteNode)
 			admin.POST("/nodes/:id/reset-secret", s.handleResetNodeSecret)
 			admin.POST("/nodes/:id/update", s.handleNodeOTAUpdate)
+			admin.GET("/nodes/:id/logs", s.handleGetNodeLogs)
 			admin.GET("/nodes/:id/permissions", s.handleGetNodePermissions)
 			admin.PUT("/nodes/:id/permissions", s.handleSetNodePermissions)
 
@@ -292,14 +293,46 @@ func (s *Server) handleNodeWS(c *gin.Context) {
 					"version": p.Version,
 				})
 			}
+		case protocol.TypeRPCReply:
+			var rep protocol.RPCReply
+			if json.Unmarshal(env.Payload, &rep) == nil {
+				s.Svc.Hub.DeliverNodeReply(env.ReqID, rep)
+			}
 		case protocol.TypeNodeHeartbeat:
 			var p protocol.NodeHeartbeatPayload
 			if json.Unmarshal(env.Payload, &p) == nil {
 				now := time.Now()
-				s.Svc.Store.DB.Model(&store.Node{}).Where("id = ?", node.ID).Updates(map[string]any{
+				updates := map[string]any{
 					"active_conns":   p.ActiveConns,
 					"active_proxies": p.ActiveProxy,
 					"last_seen_at":   now,
+				}
+				if p.FrpsStatus != "" {
+					updates["frps_status"] = p.FrpsStatus
+					updates["frps_error"] = p.FrpsError
+				}
+				if p.Health != nil {
+					updates["cpu_percent"] = p.Health.CPUPercent
+					updates["cpu_cores"] = p.Health.CPUCores
+					updates["mem_used_bytes"] = p.Health.MemUsedBytes
+					updates["mem_total_bytes"] = p.Health.MemTotalBytes
+					updates["mem_percent"] = p.Health.MemPercent
+					updates["disk_used_bytes"] = p.Health.DiskUsedBytes
+					updates["disk_total_bytes"] = p.Health.DiskTotalBytes
+					updates["disk_percent"] = p.Health.DiskPercent
+					updates["load1"] = p.Health.Load1
+					updates["load5"] = p.Health.Load5
+					updates["load15"] = p.Health.Load15
+					updates["uptime_seconds"] = p.Health.UptimeSeconds
+					updates["net_rx_bps"] = p.Health.NetRxBps
+					updates["net_tx_bps"] = p.Health.NetTxBps
+				}
+				s.Svc.Store.DB.Model(&store.Node{}).Where("id = ?", node.ID).Updates(updates)
+				s.Svc.Hub.BroadcastUI(protocol.TypeUINodeStatus, map[string]any{
+					"node_id":     node.ID,
+					"status":      store.NodeStatusOnline,
+					"frps_status": p.FrpsStatus,
+					"frps_error":  p.FrpsError,
 				})
 			}
 		case protocol.TypeAuthLogin:
