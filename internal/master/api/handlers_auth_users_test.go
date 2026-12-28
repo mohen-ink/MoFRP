@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -394,5 +395,269 @@ func TestUserLaunchCodeLoginAndRotation(t *testing.T) {
 	}
 	if _, err := client.LoginWithLaunchCode(lc2.LaunchCode, "New-PC", "", 0); err != nil {
 		t.Fatalf("expected new launch code #2 to succeed, got: %v", err)
+	}
+}
+
+func TestClientRefreshJWT(t *testing.T) {
+	srv, handler, _, adminTok := setupTestAPIServer(t)
+	httpSrv := httptest.NewServer(handler)
+	defer httpSrv.Close()
+
+	sess, err := client.LoginWithPassword(httpSrv.URL, "admin", "admin123", "Refresh-PC", "uid-refresh-1", 0)
+	if err != nil {
+		t.Fatalf("LoginWithPassword: %v", err)
+	}
+
+	// Valid device_session_token refreshes JWT
+	refreshed, err := client.RefreshClientJWT(httpSrv.URL, sess.DeviceSessionToken)
+	if err != nil {
+		t.Fatalf("RefreshClientJWT: %v", err)
+	}
+	if refreshed.JWTToken == "" || refreshed.Username != "admin" {
+		t.Fatalf("unexpected refresh result: %+v", refreshed)
+	}
+
+	// Refreshed JWT works on authenticated API
+	rr := doJSONReq(t, handler, http.MethodGet, "/api/nodes", refreshed.JWTToken, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 with refreshed JWT, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// Missing / invalid token rejected with 401
+	rr = doJSONReq(t, handler, http.MethodPost, "/api/auth/client-refresh", "", map[string]any{})
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for missing token, got %d", rr.Code)
+	}
+
+	// Revoke device session -> refresh must fail with 401
+	rr = doJSONReq(t, handler, http.MethodPost, fmt.Sprintf("/api/clients/%d/revoke", sess.ClientID), adminTok, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("revoke client failed: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = doJSONReq(t, handler, http.MethodPost, "/api/auth/client-refresh", "", map[string]any{
+		"device_session_token": sess.DeviceSessionToken,
+	})
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after revoke, got %d: %s", rr.Code, rr.Body.String())
+	}
+	_ = srv
+}
+
+func TestDuplicateClientDisplacesOldInstanceWithoutPingPong(t *testing.T) {
+	_, handler, _, _ := setupTestAPIServer(t)
+	httpSrv := httptest.NewServer(handler)
+	defer httpSrv.Close()
+
+	sess, err := client.LoginWithPassword(httpSrv.URL, "admin", "admin123", "Dup-PC", "uid-dup-1", 0)
+	if err != nil {
+		t.Fatalf("LoginWithPassword: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	sessPath1 := filepath.Join(tmpDir, "s1.json")
+	sessPath2 := filepath.Join(tmpDir, "s2.json")
+	if err := client.SaveSession(sessPath1, sess); err != nil {
+		t.Fatalf("SaveSession 1: %v", err)
+	}
+	if err := client.SaveSession(sessPath2, sess); err != nil {
+		t.Fatalf("SaveSession 2: %v", err)
+	}
+
+	eng1 := client.NewEngine(sessPath1)
+	defer eng1.Stop()
+	eng1.Start()
+
+	waitUntil := func(desc string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			if cond() {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+
+	waitUntil("eng1 connected", func() bool { return eng1.State().Connected })
+
+	// Start second engine sharing the exact same device session
+	eng2 := client.NewEngine(sessPath2)
+	defer eng2.Stop()
+	eng2.Start()
+
+	waitUntil("eng2 connected", func() bool { return eng2.State().Connected })
+	waitUntil("eng1 displaced", func() bool {
+		st := eng1.State()
+		return st.Displaced && !st.Connected && st.LoggedIn
+	})
+
+	// eng1.Done() must close when displaced so CLI mode exits cleanly
+	select {
+	case <-eng1.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected eng1.Done() to be closed after displacement")
+	}
+
+	// Ensure eng1 does not ping-pong back and kick eng2
+	time.Sleep(300 * time.Millisecond)
+	if !eng2.State().Connected || eng2.State().Displaced {
+		t.Fatalf("expected eng2 to stay stably connected, got %+v", eng2.State())
+	}
+
+	// Manual Reconnect on eng1 should take over and displace eng2
+	if err := eng1.Reconnect(); err != nil {
+		t.Fatalf("eng1.Reconnect: %v", err)
+	}
+	waitUntil("eng1 reconnected", func() bool {
+		st := eng1.State()
+		return st.Connected && !st.Displaced
+	})
+	waitUntil("eng2 displaced", func() bool {
+		st := eng2.State()
+		return st.Displaced && !st.Connected
+	})
+}
+
+func TestDashboardQuotaAndTrafficRanges(t *testing.T) {
+	srv, handler, admin, adminTok := setupTestAPIServer(t)
+
+	// Create normal user with explicit quotas
+	rr := doJSONReq(t, handler, http.MethodPost, "/api/users", adminTok, map[string]any{
+		"username":            "quotauser",
+		"password":            "password123",
+		"role":                store.RoleUser,
+		"max_tunnels":         5,
+		"max_bandwidth_mbps":  50,
+		"traffic_quota_bytes": int64(10 * 1024 * 1024 * 1024),
+	})
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("create quotauser failed: %d %s", rr.Code, rr.Body.String())
+	}
+	var userResp struct {
+		User store.User `json:"user"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &userResp)
+	qu := userResp.User
+	userTok, err := srv.Svc.IssueJWT(&qu)
+	if err != nil {
+		t.Fatalf("IssueJWT: %v", err)
+	}
+
+	// Seed node + tunnels (1 for admin, 2 for quotauser)
+	node := store.Node{Name: "n1", Host: "127.0.0.1", BindPort: 7000, Status: store.NodeStatusOnline, IsPublic: true}
+	if err := srv.Svc.Store.DB.Create(&node).Error; err != nil {
+		t.Fatalf("create node: %v", err)
+	}
+	tAdmin := store.Tunnel{UserID: admin.ID, NodeID: node.ID, Name: "a1", ProxyName: "t_a1", Protocol: "tcp", LocalPort: 80, RemotePort: 10001}
+	tU1 := store.Tunnel{UserID: qu.ID, NodeID: node.ID, Name: "u1", ProxyName: "t_u1", Protocol: "tcp", LocalPort: 81, RemotePort: 10002}
+	tU2 := store.Tunnel{UserID: qu.ID, NodeID: node.ID, Name: "u2", ProxyName: "t_u2", Protocol: "tcp", LocalPort: 82, RemotePort: 10003}
+	for _, tun := range []*store.Tunnel{&tAdmin, &tU1, &tU2} {
+		if err := srv.Svc.Store.DB.Create(tun).Error; err != nil {
+			t.Fatalf("create tunnel: %v", err)
+		}
+	}
+
+	// Seed traffic hourly buckets across multiple days/months
+	nowHour := time.Now().UTC().Truncate(time.Hour)
+	srv.Svc.Store.DB.Model(&store.User{}).Where("id = ?", qu.ID).Update("traffic_used_bytes", 3000)
+	buckets := []store.TrafficHourly{
+		{BucketHour: nowHour.Add(-2 * time.Hour), UserID: qu.ID, NodeID: node.ID, TunnelID: tU1.ID, BytesIn: 1000, BytesOut: 500},
+		{BucketHour: nowHour.Add(-72 * time.Hour), UserID: qu.ID, NodeID: node.ID, TunnelID: tU1.ID, BytesIn: 2000, BytesOut: 1000},
+		{BucketHour: nowHour.Add(-2 * time.Hour), UserID: admin.ID, NodeID: node.ID, TunnelID: tAdmin.ID, BytesIn: 400, BytesOut: 100},
+	}
+	for _, b := range buckets {
+		if err := srv.Svc.Store.DB.Create(&b).Error; err != nil {
+			t.Fatalf("create traffic bucket: %v", err)
+		}
+	}
+
+	type dashResp struct {
+		Tunnels         struct{ Total int64 `json:"total"` } `json:"tunnels"`
+		Traffic24hIn    int64                                `json:"traffic_24h_in"`
+		Traffic24hOut   int64                                `json:"traffic_24h_out"`
+		TrafficRangeIn  int64                                `json:"traffic_range_in"`
+		TrafficRangeOut int64                                `json:"traffic_range_out"`
+		TrafficRange    struct {
+			Preset      string `json:"preset"`
+			Granularity string `json:"granularity"`
+		} `json:"traffic_range"`
+		TrafficSeries []struct {
+			Hour     string `json:"hour"`
+			BytesIn  int64  `json:"bytes_in"`
+			BytesOut int64  `json:"bytes_out"`
+		} `json:"traffic_series"`
+		UserQuota struct {
+			MaxTunnels        int   `json:"max_tunnels"`
+			UsedTunnels       int64 `json:"used_tunnels"`
+			MaxBandwidthMbps  int   `json:"max_bandwidth_mbps"`
+			TrafficQuotaBytes int64 `json:"traffic_quota_bytes"`
+			TrafficUsedBytes  int64 `json:"traffic_used_bytes"`
+		} `json:"user_quota"`
+	}
+
+	// 1. Normal user sees own quota and 6h hourly traffic
+	rr = doJSONReq(t, handler, http.MethodGet, "/api/dashboard?range=6h&tz_offset=0", userTok, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("user 6h dashboard failed: %d %s", rr.Code, rr.Body.String())
+	}
+	var u6h dashResp
+	_ = json.Unmarshal(rr.Body.Bytes(), &u6h)
+	if u6h.UserQuota.MaxTunnels != 5 || u6h.UserQuota.UsedTunnels != 2 || u6h.UserQuota.MaxBandwidthMbps != 50 || u6h.UserQuota.TrafficUsedBytes != 3000 {
+		t.Fatalf("unexpected user_quota: %+v", u6h.UserQuota)
+	}
+	if u6h.TrafficRange.Granularity != "hour" || len(u6h.TrafficSeries) != 6 {
+		t.Fatalf("expected 6 hourly points, got gran=%s len=%d", u6h.TrafficRange.Granularity, len(u6h.TrafficSeries))
+	}
+	if u6h.TrafficRangeIn != 1000 || u6h.TrafficRangeOut != 500 {
+		t.Fatalf("expected user 6h traffic 1000/500, got %d/%d", u6h.TrafficRangeIn, u6h.TrafficRangeOut)
+	}
+
+	// 2. Admin sees global tunnels (3) but own used_tunnels (1), and 7d daily traffic (all users)
+	rr = doJSONReq(t, handler, http.MethodGet, "/api/dashboard?range=7d&tz_offset=0", adminTok, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("admin 7d dashboard failed: %d %s", rr.Code, rr.Body.String())
+	}
+	var a7d dashResp
+	_ = json.Unmarshal(rr.Body.Bytes(), &a7d)
+	if a7d.Tunnels.Total != 3 || a7d.UserQuota.UsedTunnels != 1 {
+		t.Fatalf("expected admin global tunnels=3 and own used_tunnels=1, got %d / %d", a7d.Tunnels.Total, a7d.UserQuota.UsedTunnels)
+	}
+	if a7d.TrafficRange.Granularity != "day" || len(a7d.TrafficSeries) != 7 {
+		t.Fatalf("expected 7 daily points, got gran=%s len=%d", a7d.TrafficRange.Granularity, len(a7d.TrafficSeries))
+	}
+	if a7d.TrafficRangeIn != 3400 || a7d.TrafficRangeOut != 1600 {
+		t.Fatalf("expected admin 7d traffic 3400/1600, got %d/%d", a7d.TrafficRangeIn, a7d.TrafficRangeOut)
+	}
+	if a7d.Traffic24hIn != 1400 || a7d.Traffic24hOut != 600 {
+		t.Fatalf("expected accurate 24h traffic 1400/600 alongside 7d, got %d/%d", a7d.Traffic24hIn, a7d.Traffic24hOut)
+	}
+
+	// 3. Custom long range (>180 days) switches to monthly granularity
+	cStart := nowHour.AddDate(0, -7, 0).Format(time.RFC3339)
+	cEnd := nowHour.Format(time.RFC3339)
+	rr = doJSONReq(t, handler, http.MethodGet, fmt.Sprintf("/api/dashboard?range=custom&start=%s&end=%s&tz_offset=0", cStart, cEnd), userTok, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("custom monthly dashboard failed: %d %s", rr.Code, rr.Body.String())
+	}
+	var cLong dashResp
+	_ = json.Unmarshal(rr.Body.Bytes(), &cLong)
+	if cLong.TrafficRange.Granularity != "month" || len(cLong.TrafficSeries) < 7 {
+		t.Fatalf("expected monthly granularity with >=7 points, got gran=%s len=%d", cLong.TrafficRange.Granularity, len(cLong.TrafficSeries))
+	}
+
+	// 4. Invalid custom ranges rejected with 400
+	rr = doJSONReq(t, handler, http.MethodGet, fmt.Sprintf("/api/dashboard?range=custom&start=%s&end=%s", cEnd, cStart), userTok, nil)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when end < start, got %d", rr.Code)
+	}
+	tooLongStart := nowHour.AddDate(-2, 0, 0).Format(time.RFC3339)
+	rr = doJSONReq(t, handler, http.MethodGet, fmt.Sprintf("/api/dashboard?range=custom&start=%s&end=%s", tooLongStart, cEnd), userTok, nil)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when span > 366d, got %d", rr.Code)
+	}
+	rr = doJSONReq(t, handler, http.MethodGet, "/api/dashboard?range=unknown", userTok, nil)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown preset, got %d", rr.Code)
 	}
 }

@@ -208,19 +208,26 @@ fn show_main_window(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let sidecar = spawn_sidecar();
-
     tauri::Builder::default()
+        // Single-instance plugin MUST be registered first so a duplicate launch
+        // focuses the existing window and exits before spawning another sidecar.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !args.iter().any(|a| a == "--minimized") {
+                show_main_window(app);
+            }
+        }))
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
         ))
-        .manage(AppState(Mutex::new(sidecar)))
         .invoke_handler(tauri::generate_handler![
             get_sidecar_info,
             launch_installer_and_quit
         ])
         .setup(|app| {
+            let sidecar = spawn_sidecar();
+            app.manage(AppState(Mutex::new(sidecar)));
+
             let show_item = MenuItem::with_id(app, "show", "打开 MoFRP", true, None::<&str>)?;
             let pause_item = MenuItem::with_id(app, "pause", "暂停全部隧道", true, None::<&str>)?;
             let resume_item = MenuItem::with_id(app, "resume", "恢复全部隧道", true, None::<&str>)?;

@@ -20,15 +20,17 @@ import (
 )
 
 type EngineState struct {
-	Version   string                         `json:"version"`
-	LoggedIn  bool                           `json:"logged_in"`
-	Connected bool                           `json:"connected"`
-	Paused    bool                           `json:"paused"`
-	LastError string                         `json:"last_error,omitempty"`
-	Session   *Session                       `json:"session,omitempty"`
-	Tunnels   []protocol.TunnelSpec          `json:"tunnels"`
-	Statuses  []protocol.TunnelRuntimeStatus `json:"statuses"`
-	Update    UpdateProgress                 `json:"update"`
+	Version         string                         `json:"version"`
+	LoggedIn        bool                           `json:"logged_in"`
+	Connected       bool                           `json:"connected"`
+	Paused          bool                           `json:"paused"`
+	Displaced       bool                           `json:"displaced"`
+	DisplacedReason string                         `json:"displaced_reason,omitempty"`
+	LastError       string                         `json:"last_error,omitempty"`
+	Session         *Session                       `json:"session,omitempty"`
+	Tunnels         []protocol.TunnelSpec          `json:"tunnels"`
+	Statuses        []protocol.TunnelRuntimeStatus `json:"statuses"`
+	Update          UpdateProgress                 `json:"update"`
 }
 
 // Engine manages the persistent Master WS control channel, heartbeat interlock,
@@ -38,11 +40,16 @@ type Engine struct {
 	Logs        *LogBuffer
 	Pool        *TunnelPool
 
-	mu        sync.RWMutex
-	session   *Session
-	connected bool
-	lastErr   string
-	cancelRun context.CancelFunc
+	mu              sync.RWMutex
+	session         *Session
+	connected       bool
+	displaced       bool
+	displacedReason string
+	lastErr         string
+	cancelRun       context.CancelFunc
+	stoppedCh       chan struct{}
+
+	refreshMu sync.Mutex
 
 	connMu  sync.Mutex
 	conn    *websocket.Conn
@@ -95,9 +102,89 @@ func (e *Engine) Start() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e.cancelRun = cancel
+	e.displaced = false
+	e.displacedReason = ""
+	e.lastErr = ""
+	stoppedCh := make(chan struct{})
+	e.stoppedCh = stoppedCh
 	e.mu.Unlock()
 
-	go e.runLoop(ctx)
+	e.notifyState()
+	go e.runLoop(ctx, stoppedCh)
+}
+
+// Done returns a channel that closes when the active run loop stops permanently
+// (for example, when the device session is revoked or displaced by another instance).
+func (e *Engine) Done() <-chan struct{} {
+	e.mu.RLock()
+	ch := e.stoppedCh
+	e.mu.RUnlock()
+	if ch == nil {
+		closed := make(chan struct{})
+		close(closed)
+		return closed
+	}
+	return ch
+}
+
+// Reconnect clears any displaced state and restarts the control channel connection.
+func (e *Engine) Reconnect() error {
+	if !e.HasSession() {
+		return errors.New("not logged in")
+	}
+	e.Logs.Append("info", "Reconnecting control channel by user request")
+	e.Start()
+	return nil
+}
+
+// RefreshJWT uses the stored device_session_token to obtain a fresh Master API JWT
+// and persists the updated session.json on disk.
+func (e *Engine) RefreshJWT() (*Session, error) {
+	e.refreshMu.Lock()
+	defer e.refreshMu.Unlock()
+
+	e.mu.RLock()
+	if e.session == nil {
+		e.mu.RUnlock()
+		return nil, errors.New("not logged in")
+	}
+	masterURL := e.session.MasterURL
+	devToken := e.session.DeviceSessionToken
+	e.mu.RUnlock()
+
+	res, err := RefreshClientJWT(masterURL, devToken)
+	if err != nil {
+		if errors.Is(err, ErrSessionRevoked) {
+			e.Logs.Append("error", "Device session rejected during JWT refresh: %v", err)
+			_ = e.Logout()
+		}
+		return nil, err
+	}
+
+	e.mu.Lock()
+	if e.session == nil || e.session.DeviceSessionToken != devToken {
+		e.mu.Unlock()
+		return nil, errors.New("session changed during refresh")
+	}
+	e.session.JWTToken = res.JWTToken
+	if res.Username != "" {
+		e.session.Username = res.Username
+	}
+	if res.Role != "" {
+		e.session.Role = res.Role
+	}
+	if res.DeviceName != "" {
+		e.session.DeviceName = res.DeviceName
+	}
+	cp := *e.session
+	e.mu.Unlock()
+
+	if err := SaveSession(e.SessionPath, &cp); err != nil {
+		e.Logs.Append("warn", "Failed to save refreshed session: %v", err)
+	}
+	e.Logs.Append("info", "Refreshed Master API JWT token")
+	e.notifyState()
+	return &cp, nil
 }
 
 func (e *Engine) Stop() {
@@ -107,6 +194,8 @@ func (e *Engine) Stop() {
 		e.cancelRun = nil
 	}
 	e.connected = false
+	e.displaced = false
+	e.displacedReason = ""
 	e.mu.Unlock()
 
 	e.connMu.Lock()
@@ -200,15 +289,17 @@ func (e *Engine) State() EngineState {
 	e.updateMu.Unlock()
 
 	st := EngineState{
-		Version:   ClientVersion,
-		LoggedIn:  e.session != nil,
-		Connected: e.connected,
-		Paused:    e.Pool.IsPaused(),
-		LastError: e.lastErr,
-		Session:   sessCopy,
-		Tunnels:   e.Pool.SnapshotTunnels(),
-		Statuses:  e.Pool.SnapshotStatuses(),
-		Update:    upd,
+		Version:         ClientVersion,
+		LoggedIn:        e.session != nil,
+		Connected:       e.connected,
+		Paused:          e.Pool.IsPaused(),
+		Displaced:       e.displaced,
+		DisplacedReason: e.displacedReason,
+		LastError:       e.lastErr,
+		Session:         sessCopy,
+		Tunnels:         e.Pool.SnapshotTunnels(),
+		Statuses:        e.Pool.SnapshotStatuses(),
+		Update:          upd,
 	}
 	e.mu.RUnlock()
 	return st
@@ -312,7 +403,18 @@ func (e *Engine) notifyState() {
 	}
 }
 
-func (e *Engine) runLoop(ctx context.Context) {
+type connectResult struct {
+	connected   bool
+	connectedAt time.Time
+	revoked     bool
+	replaced    bool
+	err         error
+}
+
+func (e *Engine) runLoop(ctx context.Context, stoppedCh chan struct{}) {
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+
 	// Heartbeat & status reporter loop
 	go func() {
 		ticker := time.NewTicker(15 * time.Second)
@@ -322,7 +424,7 @@ func (e *Engine) runLoop(ctx context.Context) {
 		lastStatus := make(map[uint]string)
 		for {
 			select {
-			case <-ctx.Done():
+			case <-runCtx.Done():
 				return
 			case <-ticker.C:
 				_ = e.sendEvent(protocol.TypeClientHeartbeat, map[string]any{"ts": time.Now().Unix()})
@@ -353,32 +455,54 @@ func (e *Engine) runLoop(ctx context.Context) {
 	backoff := time.Second
 	for {
 		select {
-		case <-ctx.Done():
+		case <-runCtx.Done():
 			return
 		default:
 		}
 
-		revoked, err := e.connectOnce(ctx)
-		if ctx.Err() != nil {
+		res := e.connectOnce(runCtx)
+		if runCtx.Err() != nil {
 			return
 		}
-		if revoked {
+		if res.revoked {
 			e.Logs.Append("error", "Device session was revoked by Master; stopping client")
 			_ = e.Logout()
+			close(stoppedCh)
 			return
+		}
+		if res.replaced {
+			reason := "same device connected from another session"
+			if res.err != nil && strings.TrimSpace(res.err.Error()) != "" {
+				reason = res.err.Error()
+			}
+			e.mu.Lock()
+			e.connected = false
+			e.displaced = true
+			e.displacedReason = reason
+			e.lastErr = reason
+			e.mu.Unlock()
+			e.Pool.StopAll()
+			e.notifyState()
+			e.Logs.Append("warn", "Control channel displaced by another instance of this device (%s); auto-reconnect paused", reason)
+			close(stoppedCh)
+			return
+		}
+
+		if res.connected && time.Since(res.connectedAt) >= 10*time.Second {
+			backoff = time.Second
 		}
 
 		e.mu.Lock()
 		e.connected = false
-		if err != nil {
-			e.lastErr = err.Error()
+		if res.err != nil {
+			e.lastErr = res.err.Error()
 		}
 		e.mu.Unlock()
 		e.notifyState()
 
-		e.Logs.Append("warn", "Control channel disconnected: %v (reconnecting in %s)", err, backoff)
+		e.Logs.Append("warn", "Control channel disconnected: %v (reconnecting in %s)", res.err, backoff)
 		select {
-		case <-ctx.Done():
+		case <-runCtx.Done():
 			return
 		case <-time.After(backoff):
 		}
@@ -388,37 +512,48 @@ func (e *Engine) runLoop(ctx context.Context) {
 	}
 }
 
-func (e *Engine) connectOnce(ctx context.Context) (bool, error) {
+func (e *Engine) connectOnce(ctx context.Context) connectResult {
 	e.mu.RLock()
 	sess := e.session
 	e.mu.RUnlock()
 	if sess == nil {
-		return false, errors.New("not logged in")
+		return connectResult{err: errors.New("not logged in")}
 	}
 
 	wsURL, err := buildClientWSURL(sess.MasterURL, sess.DeviceSessionToken)
 	if err != nil {
-		return false, err
+		return connectResult{err: err}
 	}
 
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
 	conn, resp, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
 		if resp != nil && resp.StatusCode == 401 {
-			return true, errors.New("session rejected (HTTP 401)")
+			return connectResult{revoked: true, err: errors.New("session rejected (HTTP 401)")}
 		}
-		return false, err
+		return connectResult{err: err}
 	}
 
+	connectedAt := time.Now()
 	e.connMu.Lock()
 	e.conn = conn
 	e.connMu.Unlock()
 
 	e.mu.Lock()
 	e.connected = true
+	e.displaced = false
+	e.displacedReason = ""
 	e.lastErr = ""
 	e.mu.Unlock()
 	e.notifyState()
+
+	if JWTNeedsRefresh(sess.JWTToken, 24*time.Hour) {
+		go func() {
+			if _, err := e.RefreshJWT(); err != nil && !errors.Is(err, ErrRefreshUnsupported) {
+				e.Logs.Append("warn", "Background JWT refresh failed: %v", err)
+			}
+		}()
+	}
 
 	defer func() {
 		e.connMu.Lock()
@@ -441,12 +576,12 @@ func (e *Engine) connectOnce(ctx context.Context) (bool, error) {
 	for {
 		select {
 		case <-ctx.Done():
-			return false, ctx.Err()
+			return connectResult{connected: true, connectedAt: connectedAt, err: ctx.Err()}
 		default:
 		}
 		var env protocol.Envelope
 		if err := conn.ReadJSON(&env); err != nil {
-			return false, err
+			return connectResult{connected: true, connectedAt: connectedAt, err: err}
 		}
 		switch env.Type {
 		case protocol.TypeRPCReply:
@@ -464,12 +599,19 @@ func (e *Engine) connectOnce(ctx context.Context) (bool, error) {
 		case protocol.TypeForceDisconnect:
 			var p protocol.ForceDisconnectPayload
 			if json.Unmarshal(env.Payload, &p) == nil {
-				e.Logs.Append("warn", "Master requested disconnect: %s", p.Reason)
+				reason := strings.TrimSpace(p.Reason)
+				if reason == "" {
+					reason = "disconnected by master"
+				}
+				e.Logs.Append("warn", "Master requested disconnect: %s", reason)
 				e.Pool.StopAll()
 				if p.Revoked {
-					return true, errors.New(p.Reason)
+					return connectResult{connected: true, connectedAt: connectedAt, revoked: true, err: errors.New(reason)}
 				}
-				return false, errors.New(p.Reason)
+				if p.Replaced {
+					return connectResult{connected: true, connectedAt: connectedAt, replaced: true, err: errors.New(reason)}
+				}
+				return connectResult{connected: true, connectedAt: connectedAt, err: errors.New(reason)}
 			}
 		}
 	}

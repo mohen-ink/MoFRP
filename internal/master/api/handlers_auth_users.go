@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -123,6 +124,41 @@ func (s *Server) handleClientLogin(c *gin.Context) {
 	})
 }
 
+func (s *Server) handleClientRefresh(c *gin.Context) {
+	var body struct {
+		DeviceSessionToken string `json:"device_session_token"`
+	}
+	_ = c.ShouldBindJSON(&body)
+
+	rawToken := strings.TrimSpace(body.DeviceSessionToken)
+	if rawToken == "" {
+		rawToken = strings.TrimSpace(c.GetHeader("X-Client-Token"))
+	}
+	if rawToken == "" {
+		rawToken = extractBearer(c)
+	}
+	if rawToken == "" {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "missing device session token"})
+		return
+	}
+
+	client, user, err := s.Svc.VerifyClientSession(rawToken)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	jwtToken, err := s.Svc.IssueJWT(user)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"jwt_token": jwtToken,
+		"user":      user,
+		"client":    client,
+	})
+}
+
 func (s *Server) handleMe(c *gin.Context) {
 	u := currentUser(c)
 	c.JSON(http.StatusOK, gin.H{"user": u})
@@ -199,9 +235,120 @@ func (s *Server) handleChangePassword(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
+func parseDashboardTimeParam(raw string, loc *time.Location, isEnd bool) (time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, fmt.Errorf("empty time value")
+	}
+	if sec, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		return time.Unix(sec, 0).In(loc), nil
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.In(loc), nil
+	}
+	if t, err := time.ParseInLocation("2006-01-02T15:04:05", raw, loc); err == nil {
+		return t, nil
+	}
+	if t, err := time.ParseInLocation("2006-01-02T15:04", raw, loc); err == nil {
+		return t, nil
+	}
+	if t, err := time.ParseInLocation("2006-01-02", raw, loc); err == nil {
+		if isEnd {
+			return t.Add(23*time.Hour + 59*time.Minute + 59*time.Second), nil
+		}
+		return t, nil
+	}
+	return time.Time{}, fmt.Errorf("unsupported time format: %q", raw)
+}
+
+func resolveDashboardRange(c *gin.Context, now time.Time) (preset string, start, end time.Time, granularity string, loc *time.Location, err error) {
+	loc = now.Location()
+	if tzStr := strings.TrimSpace(c.Query("tz_offset")); tzStr != "" {
+		if mins, parseErr := strconv.Atoi(tzStr); parseErr == nil && mins >= -14*60 && mins <= 14*60 {
+			loc = time.FixedZone("ClientTZ", mins*60)
+		}
+	}
+	localNow := now.In(loc)
+	curHour := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), localNow.Hour(), 0, 0, 0, loc)
+	todayStart := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
+
+	preset = strings.ToLower(strings.TrimSpace(c.Query("range")))
+	rawStart := strings.TrimSpace(c.Query("start"))
+	rawEnd := strings.TrimSpace(c.Query("end"))
+	if preset == "" {
+		if rawStart != "" || rawEnd != "" {
+			preset = "custom"
+		} else {
+			preset = "24h"
+		}
+	}
+
+	switch preset {
+	case "6h":
+		start = curHour.Add(-5 * time.Hour)
+		end = curHour
+	case "24h":
+		start = curHour.Add(-23 * time.Hour)
+		end = curHour
+	case "today":
+		start = todayStart
+		end = curHour
+	case "7d":
+		start = todayStart.AddDate(0, 0, -6)
+		end = todayStart.Add(23*time.Hour + 59*time.Minute + 59*time.Second)
+	case "30d":
+		start = todayStart.AddDate(0, 0, -29)
+		end = todayStart.Add(23*time.Hour + 59*time.Minute + 59*time.Second)
+	case "this_month":
+		start = time.Date(localNow.Year(), localNow.Month(), 1, 0, 0, 0, 0, loc)
+		end = todayStart.Add(23*time.Hour + 59*time.Minute + 59*time.Second)
+	case "90d":
+		start = todayStart.AddDate(0, 0, -89)
+		end = todayStart.Add(23*time.Hour + 59*time.Minute + 59*time.Second)
+	case "custom":
+		if rawStart == "" || rawEnd == "" {
+			return "", time.Time{}, time.Time{}, "", nil, fmt.Errorf("custom range requires both start and end")
+		}
+		start, err = parseDashboardTimeParam(rawStart, loc, false)
+		if err != nil {
+			return "", time.Time{}, time.Time{}, "", nil, fmt.Errorf("invalid start time: %w", err)
+		}
+		end, err = parseDashboardTimeParam(rawEnd, loc, true)
+		if err != nil {
+			return "", time.Time{}, time.Time{}, "", nil, fmt.Errorf("invalid end time: %w", err)
+		}
+		if end.Before(start) {
+			return "", time.Time{}, time.Time{}, "", nil, fmt.Errorf("end time must be after start time")
+		}
+		if end.Sub(start) > 366*24*time.Hour {
+			return "", time.Time{}, time.Time{}, "", nil, fmt.Errorf("custom range cannot exceed 366 days")
+		}
+	default:
+		return "", time.Time{}, time.Time{}, "", nil, fmt.Errorf("unsupported range preset: %q", preset)
+	}
+
+	span := end.Sub(start)
+	switch {
+	case preset == "6h" || preset == "24h" || preset == "today" || span <= 48*time.Hour:
+		granularity = "hour"
+	case span <= 180*24*time.Hour:
+		granularity = "day"
+	default:
+		granularity = "month"
+	}
+	return preset, start, end, granularity, loc, nil
+}
+
 func (s *Server) handleDashboard(c *gin.Context) {
 	u := currentUser(c)
 	isAdmin := u.Role == store.RoleAdmin
+
+	now := time.Now()
+	preset, rangeStart, rangeEnd, granularity, loc, rangeErr := resolveDashboardRange(c, now)
+	if rangeErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": rangeErr.Error()})
+		return
+	}
 
 	var totalNodes, onlineNodes int64
 	if isAdmin {
@@ -229,7 +376,7 @@ func (s *Server) handleDashboard(c *gin.Context) {
 	}
 	cqOnline.Count(&onlineClients)
 
-	var totalTunnels, runningTunnels int64
+	var totalTunnels, runningTunnels, userUsedTunnels int64
 	tq := s.Svc.Store.DB.Model(&store.Tunnel{})
 	if !isAdmin {
 		tq = tq.Where("user_id = ?", u.ID)
@@ -240,18 +387,23 @@ func (s *Server) handleDashboard(c *gin.Context) {
 		tqRun = tqRun.Where("user_id = ?", u.ID)
 	}
 	tqRun.Count(&runningTunnels)
+	if isAdmin {
+		s.Svc.Store.DB.Model(&store.Tunnel{}).Where("user_id = ?", u.ID).Count(&userUsedTunnels)
+	} else {
+		userUsedTunnels = totalTunnels
+	}
 
-	// Last 24 hours traffic series
-	since := time.Now().Add(-23 * time.Hour).Truncate(time.Hour)
 	type hourRow struct {
 		BucketHour time.Time
 		BytesIn    int64
 		BytesOut   int64
 	}
+	queryStart := rangeStart.Truncate(time.Hour)
+	queryEnd := rangeEnd.Truncate(time.Hour)
 	var rows []hourRow
 	hq := s.Svc.Store.DB.Model(&store.TrafficHourly{}).
 		Select("bucket_hour, SUM(bytes_in) as bytes_in, SUM(bytes_out) as bytes_out").
-		Where("bucket_hour >= ?", since).
+		Where("bucket_hour >= ? AND bucket_hour <= ?", queryStart, queryEnd).
 		Group("bucket_hour").
 		Order("bucket_hour asc")
 	if !isAdmin {
@@ -259,23 +411,109 @@ func (s *Server) handleDashboard(c *gin.Context) {
 	}
 	hq.Scan(&rows)
 
-	rowMap := make(map[int64]hourRow, len(rows))
-	for _, r := range rows {
-		rowMap[r.BucketHour.Truncate(time.Hour).Unix()] = r
+	type aggTotals struct {
+		in  int64
+		out int64
 	}
-	series := make([]gin.H, 0, 24)
-	var todayIn, todayOut int64
-	for i := 0; i < 24; i++ {
-		h := since.Add(time.Duration(i) * time.Hour)
-		r := rowMap[h.Unix()]
-		todayIn += r.BytesIn
-		todayOut += r.BytesOut
-		series = append(series, gin.H{
-			"hour":      h.Format("15:04"),
-			"ts":        h.Unix(),
-			"bytes_in":  r.BytesIn,
-			"bytes_out": r.BytesOut,
-		})
+	bucketTotals := make(map[int64]aggTotals)
+	for _, r := range rows {
+		lt := r.BucketHour.In(loc)
+		var key int64
+		switch granularity {
+		case "hour":
+			key = time.Date(lt.Year(), lt.Month(), lt.Day(), lt.Hour(), 0, 0, 0, loc).Unix()
+		case "day":
+			key = time.Date(lt.Year(), lt.Month(), lt.Day(), 0, 0, 0, 0, loc).Unix()
+		case "month":
+			key = time.Date(lt.Year(), lt.Month(), 1, 0, 0, 0, 0, loc).Unix()
+		}
+		cur := bucketTotals[key]
+		cur.in += r.BytesIn
+		cur.out += r.BytesOut
+		bucketTotals[key] = cur
+	}
+
+	series := make([]gin.H, 0, 32)
+	var rangeIn, rangeOut int64
+	switch granularity {
+	case "hour":
+		cur := time.Date(rangeStart.Year(), rangeStart.Month(), rangeStart.Day(), rangeStart.Hour(), 0, 0, 0, loc)
+		endAligned := time.Date(rangeEnd.Year(), rangeEnd.Month(), rangeEnd.Day(), rangeEnd.Hour(), 0, 0, 0, loc)
+		multiDay := endAligned.Sub(cur) >= 24*time.Hour
+		for !cur.After(endAligned) {
+			t := bucketTotals[cur.Unix()]
+			rangeIn += t.in
+			rangeOut += t.out
+			label := cur.Format("15:04")
+			if multiDay {
+				label = cur.Format("01-02 15:00")
+			}
+			series = append(series, gin.H{
+				"hour":      label,
+				"label":     label,
+				"ts":        cur.Unix(),
+				"bytes_in":  t.in,
+				"bytes_out": t.out,
+			})
+			cur = cur.Add(time.Hour)
+		}
+	case "day":
+		cur := time.Date(rangeStart.Year(), rangeStart.Month(), rangeStart.Day(), 0, 0, 0, 0, loc)
+		endDay := time.Date(rangeEnd.Year(), rangeEnd.Month(), rangeEnd.Day(), 0, 0, 0, 0, loc)
+		multiYear := cur.Year() != endDay.Year()
+		for !cur.After(endDay) {
+			t := bucketTotals[cur.Unix()]
+			rangeIn += t.in
+			rangeOut += t.out
+			label := cur.Format("01-02")
+			if multiYear {
+				label = cur.Format("2006-01-02")
+			}
+			series = append(series, gin.H{
+				"hour":      label,
+				"label":     label,
+				"ts":        cur.Unix(),
+				"bytes_in":  t.in,
+				"bytes_out": t.out,
+			})
+			cur = cur.AddDate(0, 0, 1)
+		}
+	case "month":
+		cur := time.Date(rangeStart.Year(), rangeStart.Month(), 1, 0, 0, 0, 0, loc)
+		endMonth := time.Date(rangeEnd.Year(), rangeEnd.Month(), 1, 0, 0, 0, 0, loc)
+		for !cur.After(endMonth) {
+			t := bucketTotals[cur.Unix()]
+			rangeIn += t.in
+			rangeOut += t.out
+			label := cur.Format("2006-01")
+			series = append(series, gin.H{
+				"hour":      label,
+				"label":     label,
+				"ts":        cur.Unix(),
+				"bytes_in":  t.in,
+				"bytes_out": t.out,
+			})
+			cur = cur.AddDate(0, 1, 0)
+		}
+	}
+
+	// Keep traffic_24h_in / traffic_24h_out accurate even when querying other ranges
+	traffic24hIn, traffic24hOut := rangeIn, rangeOut
+	if preset != "24h" {
+		since24h := now.Add(-23 * time.Hour).Truncate(time.Hour)
+		var sum24 struct {
+			BytesIn  int64
+			BytesOut int64
+		}
+		q24 := s.Svc.Store.DB.Model(&store.TrafficHourly{}).
+			Select("COALESCE(SUM(bytes_in), 0) as bytes_in, COALESCE(SUM(bytes_out), 0) as bytes_out").
+			Where("bucket_hour >= ?", since24h)
+		if !isAdmin {
+			q24 = q24.Where("user_id = ?", u.ID)
+		}
+		q24.Scan(&sum24)
+		traffic24hIn = sum24.BytesIn
+		traffic24hOut = sum24.BytesOut
 	}
 
 	var totalUsers int64
@@ -284,15 +522,30 @@ func (s *Server) handleDashboard(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"nodes":            gin.H{"total": totalNodes, "online": onlineNodes},
-		"clients":          gin.H{"total": totalClients, "online": onlineClients},
-		"tunnels":          gin.H{"total": totalTunnels, "running": runningTunnels},
-		"users_total":      totalUsers,
-		"traffic_24h_in":   todayIn,
-		"traffic_24h_out":  todayOut,
+		"nodes":             gin.H{"total": totalNodes, "online": onlineNodes},
+		"clients":           gin.H{"total": totalClients, "online": onlineClients},
+		"tunnels":           gin.H{"total": totalTunnels, "running": runningTunnels},
+		"users_total":       totalUsers,
+		"traffic_24h_in":    traffic24hIn,
+		"traffic_24h_out":   traffic24hOut,
+		"traffic_range_in":  rangeIn,
+		"traffic_range_out": rangeOut,
+		"traffic_range": gin.H{
+			"preset":      preset,
+			"start_ts":    rangeStart.Unix(),
+			"end_ts":      rangeEnd.Unix(),
+			"granularity": granularity,
+		},
 		"traffic_series":   series,
 		"user_quota_bytes": u.TrafficQuotaBytes,
 		"user_used_bytes":  u.TrafficUsedBytes,
+		"user_quota": gin.H{
+			"max_tunnels":         u.MaxTunnels,
+			"used_tunnels":        userUsedTunnels,
+			"max_bandwidth_mbps":  u.MaxBandwidthMbps,
+			"traffic_quota_bytes": u.TrafficQuotaBytes,
+			"traffic_used_bytes":  u.TrafficUsedBytes,
+		},
 	})
 }
 

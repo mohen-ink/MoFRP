@@ -52,6 +52,7 @@ func (s *Server) Engine() *gin.Engine {
 		api.POST("/auth/login", s.handleLogin)
 		api.POST("/auth/register", s.handleRegister)
 		api.POST("/auth/client-login", s.handleClientLogin)
+		api.POST("/auth/client-refresh", s.handleClientRefresh)
 	}
 
 	// Authenticated APIs (Web UI & Tauri Desktop)

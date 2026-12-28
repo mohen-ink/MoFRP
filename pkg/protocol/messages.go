@@ -336,7 +336,9 @@ type TunnelStatusReportPayload struct {
 }
 
 // ForceDisconnectPayload instructs Client to disconnect and optionally clear its revoked session.
+// Replaced is true when Master displaces an older connection for the same client ID.
 type ForceDisconnectPayload struct {
-	Reason  string `json:"reason"`
-	Revoked bool   `json:"revoked"`
+	Reason   string `json:"reason"`
+	Revoked  bool   `json:"revoked"`
+	Replaced bool   `json:"replaced,omitempty"`
 }

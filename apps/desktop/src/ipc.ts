@@ -79,10 +79,19 @@ export interface EngineState {
   logged_in: boolean;
   connected: boolean;
   paused: boolean;
+  displaced?: boolean;
+  displaced_reason?: string;
   last_error?: string;
   session?: EngineSession;
   statuses: TunnelRuntimeStatus[];
   update?: ClientUpdateProgress;
+}
+
+export class IPCRequestError extends Error {
+  constructor(message: string, public status: number, public code?: string) {
+    super(message);
+    this.name = 'IPCRequestError';
+  }
 }
 
 export async function launchInstallerAndQuit(installerPath: string): Promise<void> {
@@ -118,7 +127,7 @@ export class SidecarIPC {
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
-      throw new Error(data?.error || `IPC HTTP ${resp.status}`);
+      throw new IPCRequestError(data?.error || `IPC HTTP ${resp.status}`, resp.status, data?.code);
     }
     return data as T;
   }
@@ -153,6 +162,14 @@ export class SidecarIPC {
 
   resume() {
     return this.req<EngineState>('/ipc/resume', 'POST');
+  }
+
+  reconnect() {
+    return this.req<EngineState>('/ipc/reconnect', 'POST');
+  }
+
+  refreshToken() {
+    return this.req<EngineState>('/ipc/refresh-token', 'POST');
   }
 
   logs() {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -44,6 +45,8 @@ func StartIPCServer(engine *Engine, port int, secret string) (*IPCServer, error)
 	mux.HandleFunc("/ipc/logout", s.auth(s.handleLogout))
 	mux.HandleFunc("/ipc/pause", s.auth(s.handlePause))
 	mux.HandleFunc("/ipc/resume", s.auth(s.handleResume))
+	mux.HandleFunc("/ipc/reconnect", s.auth(s.handleReconnect))
+	mux.HandleFunc("/ipc/refresh-token", s.auth(s.handleRefreshToken))
 	mux.HandleFunc("/ipc/logs", s.auth(s.handleLogs))
 	mux.HandleFunc("/ipc/update/config", s.auth(s.handleUpdateConfig))
 	mux.HandleFunc("/ipc/update/check", s.auth(s.handleUpdateCheck))
@@ -141,6 +144,37 @@ func (s *IPCServer) handlePause(w http.ResponseWriter, r *http.Request) {
 
 func (s *IPCServer) handleResume(w http.ResponseWriter, r *http.Request) {
 	s.engine.SetPaused(false)
+	writeJSON(w, http.StatusOK, s.engine.State())
+}
+
+func (s *IPCServer) handleReconnect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if err := s.engine.Reconnect(); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.engine.State())
+}
+
+func (s *IPCServer) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if _, err := s.engine.RefreshJWT(); err != nil {
+		switch {
+		case errors.Is(err, ErrRefreshUnsupported):
+			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": err.Error(), "code": "unsupported"})
+		case errors.Is(err, ErrSessionRevoked):
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error(), "code": "revoked"})
+		default:
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		}
+		return
+	}
 	writeJSON(w, http.StatusOK, s.engine.State())
 }
 

@@ -31,6 +31,9 @@ import {
   Server,
   ArrowDownUp,
   Cable,
+  HardDrive,
+  Layers,
+  Gauge,
 } from 'lucide-react';
 import {
   ApiClient,
@@ -42,9 +45,11 @@ import {
   type TunnelCheckResult,
   type TunnelPayload,
   type TunnelProtocol,
+  type User,
 } from '@mofrp/shared';
 import {
   getSidecarInfo,
+  IPCRequestError,
   launchInstallerAndQuit,
   SidecarIPC,
   type ClientUpdateCheckResult,
@@ -94,10 +99,16 @@ export default function App() {
   const [loginErr, setLoginErr] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
 
-  // Tunnel & Node state fetched from Master API
+  // Tunnel, Node & Account Quota state fetched from Master API
   const [nodes, setNodes] = useState<Node[]>([]);
   const [tunnels, setTunnels] = useState<Tunnel[]>([]);
+  const [accountUser, setAccountUser] = useState<User | null>(null);
+  const [masterLoaded, setMasterLoaded] = useState(false);
+  const [masterErr, setMasterErr] = useState<{ message: string; needRelogin?: boolean } | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
   const [copiedId, setCopiedId] = useState<number | null>(null);
+  const latestJwtRef = useRef<string | null>(null);
+  const refreshPromiseRef = useRef<Promise<string | null> | null>(null);
 
   // Modal state
   const [modalOpen, setModalOpen] = useState(false);
@@ -219,29 +230,75 @@ export default function App() {
     }
   }, [logs, logsOpen]);
 
+  latestJwtRef.current = engine?.session?.jwt_token || null;
+
   const masterApi = useMemo(() => {
-    if (!engine?.session) return null;
-    const base = engine.session.master_url;
-    const jwt = engine.session.jwt_token;
+    const base = engine?.session?.master_url;
+    if (!base) return null;
     return new ApiClient(
       () => base,
-      () => jwt
+      () => latestJwtRef.current,
+      undefined,
+      async () => {
+        if (!ipc) return null;
+        if (!refreshPromiseRef.current) {
+          refreshPromiseRef.current = ipc
+            .refreshToken()
+            .then((st) => {
+              setEngine(st);
+              const nextJwt = st.session?.jwt_token || null;
+              latestJwtRef.current = nextJwt;
+              return nextJwt;
+            })
+            .catch((err) => {
+              if (err instanceof IPCRequestError && err.code === 'unsupported') {
+                const e = new Error('登录凭证已过期，且当前 Master 版本暂不支持自动续签，请退出后重新登录或升级 Master') as Error & {
+                  needRelogin?: boolean;
+                };
+                e.needRelogin = true;
+                throw e;
+              }
+              if (err instanceof IPCRequestError && err.code === 'revoked') {
+                const e = new Error('设备会话已失效或账号已被禁用，请重新登录') as Error & {
+                  needRelogin?: boolean;
+                };
+                e.needRelogin = true;
+                throw e;
+              }
+              throw err;
+            })
+            .finally(() => {
+              refreshPromiseRef.current = null;
+            });
+        }
+        return refreshPromiseRef.current;
+      }
     );
-  }, [engine?.session?.master_url, engine?.session?.jwt_token]);
+  }, [engine?.session?.master_url, ipc]);
 
   const loadMasterData = useCallback(async () => {
-    if (!masterApi || !engine?.session) return;
+    if (!masterApi || !engine?.logged_in) return;
     try {
-      const [nRes, tRes] = await Promise.all([
+      const [nRes, tRes, meRes] = await Promise.all([
         masterApi.listNodes(),
         masterApi.listTunnels({ mine: true }),
+        masterApi.me(),
       ]);
       setNodes(nRes.nodes || []);
       setTunnels(tRes.tunnels || []);
-    } catch {
-      // ignore transient network errors
+      setAccountUser(meRes.user || null);
+      setMasterErr(null);
+      setMasterLoaded(true);
+    } catch (e: any) {
+      const status = typeof e?.status === 'number' ? e.status : 0;
+      const needRelogin = Boolean(e?.needRelogin) || status === 401;
+      const msg =
+        e?.message ||
+        (status === 401 ? '登录凭证已过期，请退出后重新登录' : '无法连接到 Master 接口');
+      setMasterErr({ message: msg, needRelogin });
+      setMasterLoaded(true);
     }
-  }, [masterApi, engine?.session]);
+  }, [masterApi, engine?.logged_in]);
 
   useEffect(() => {
     if (engine?.logged_in) {
@@ -249,7 +306,25 @@ export default function App() {
       const id = window.setInterval(loadMasterData, 8000);
       return () => window.clearInterval(id);
     }
-  }, [engine?.logged_in, loadMasterData]);
+    setNodes([]);
+    setTunnels([]);
+    setAccountUser(null);
+    setMasterErr(null);
+    setMasterLoaded(false);
+  }, [engine?.logged_in, engine?.session?.jwt_token, loadMasterData]);
+
+  const handleReconnect = async () => {
+    if (!ipc || reconnecting) return;
+    setReconnecting(true);
+    try {
+      const st = await ipc.reconnect();
+      setEngine(st);
+    } catch {
+      // ignore
+    } finally {
+      setReconnecting(false);
+    }
+  };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -874,14 +949,42 @@ export default function App() {
   }).length;
   const onlineNodes = nodes.filter((n) => n.status === 'online').length;
   const totalTraffic = tunnels.reduce((sum, t) => sum + t.traffic_in_bytes + t.traffic_out_bytes, 0);
+  const accountTrafficUsed = accountUser ? accountUser.traffic_used_bytes : totalTraffic;
+  const trafficQuotaBytes = accountUser?.traffic_quota_bytes ?? 0;
+  const trafficQuotaPct =
+    trafficQuotaBytes > 0
+      ? Math.min(100, Math.round((accountTrafficUsed / trafficQuotaBytes) * 100))
+      : 0;
+  const trafficExhausted = trafficQuotaBytes > 0 && accountTrafficUsed >= trafficQuotaBytes;
+  const maxTunnels = accountUser?.max_tunnels ?? 0;
+  const tunnelQuotaPct =
+    maxTunnels > 0 ? Math.min(100, Math.round((tunnels.length / maxTunnels) * 100)) : 0;
+  const tunnelFull = maxTunnels > 0 && tunnels.length >= maxTunnels;
+  const maxBandwidthMbps = accountUser?.max_bandwidth_mbps ?? 0;
 
   const connectionTone = !engine
     ? { label: '启动中', dot: 'bg-[var(--text-muted)]', chip: 'bg-[var(--status-muted-bg)] text-[var(--status-muted)]' }
+    : engine.displaced
+    ? { label: '已在别处连接', dot: 'bg-[var(--status-warn)]', chip: 'bg-[var(--status-warn-bg)] text-[var(--status-warn)]' }
     : engine.paused
     ? { label: '已暂停', dot: 'bg-[var(--status-warn)]', chip: 'bg-[var(--status-warn-bg)] text-[var(--status-warn)]' }
     : engine.connected
     ? { label: '服务器已连接', dot: 'bg-[var(--status-ok)]', chip: 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]' }
     : { label: '连接中断 · 重试中', dot: 'bg-[var(--status-err)]', chip: 'bg-[var(--status-err-bg)] text-[var(--status-err)]' };
+
+  const versionLabel = engine?.version
+    ? engine.version.startsWith('v')
+      ? engine.version
+      : `v${engine.version}`
+    : 'Desktop';
+
+  const createDisabledReason = masterErr
+    ? '节点列表加载失败，请先处理上方错误后重试'
+    : !masterLoaded
+    ? '正在加载可用节点...'
+    : nodes.length === 0
+    ? '当前账号暂无可用节点，请先在 Master 管理面板添加节点或分配节点权限'
+    : undefined;
 
   return (
     <div className="h-full flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)] overflow-hidden">
@@ -905,7 +1008,7 @@ export default function App() {
           <div data-tauri-drag-region className="flex items-baseline gap-2 min-w-0 pointer-events-none">
             <span className="text-[12px] font-semibold tracking-tight">MoFRP</span>
             <span className="text-[10px] text-[var(--text-muted)] font-mono-num">
-              {engine?.version ? `v${engine.version}` : 'Desktop'}
+              {versionLabel}
             </span>
           </div>
           {loggedIn && (
@@ -1171,9 +1274,177 @@ export default function App() {
                 <div className="relative mt-4 grid grid-cols-3 gap-2">
                   <Stat icon={Activity} label="运行中隧道" value={`${runningTunnels}/${tunnels.length}`} />
                   <Stat icon={Server} label="在线节点" value={`${onlineNodes}/${nodes.length}`} />
-                  <Stat icon={ArrowDownUp} label="累计流量" value={formatBytes(totalTraffic)} />
+                  <Stat icon={ArrowDownUp} label="账号已用流量" value={formatBytes(accountTrafficUsed)} />
                 </div>
+
+                {accountUser && (
+                  <div className="relative mt-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-3 py-2.5 grid grid-cols-3 gap-3">
+                    {/* Traffic quota */}
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex items-center justify-between gap-1 text-[10px]">
+                        <span className="inline-flex items-center gap-1 text-[var(--text-muted)]">
+                          <HardDrive className="w-3 h-3 shrink-0" />
+                          流量配额
+                        </span>
+                        {trafficQuotaBytes > 0 ? (
+                          <span
+                            className={`font-mono-num font-medium ${
+                              trafficExhausted || trafficQuotaPct >= 90
+                                ? 'text-[var(--status-err)]'
+                                : trafficQuotaPct >= 75
+                                ? 'text-[var(--status-warn)]'
+                                : 'text-[var(--text-secondary)]'
+                            }`}
+                          >
+                            {trafficExhausted ? '已耗尽' : `${trafficQuotaPct}%`}
+                          </span>
+                        ) : (
+                          <span className="text-[var(--text-muted)]">不限</span>
+                        )}
+                      </div>
+                      <div className="font-mono-num text-[11px] font-medium truncate">
+                        {formatBytes(accountTrafficUsed)}
+                        <span className="text-[var(--text-muted)] font-normal">
+                          {' / '}
+                          {trafficQuotaBytes > 0 ? formatBytes(trafficQuotaBytes) : '不限'}
+                        </span>
+                      </div>
+                      {trafficQuotaBytes > 0 && (
+                        <div className="h-1 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                          <div
+                            className="h-full rounded-full transition-all duration-300"
+                            style={{
+                              width: `${trafficQuotaPct}%`,
+                              backgroundColor:
+                                trafficQuotaPct >= 90
+                                  ? 'var(--status-err)'
+                                  : trafficQuotaPct >= 75
+                                  ? 'var(--status-warn)'
+                                  : 'var(--status-ok)',
+                            }}
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Tunnel count quota */}
+                    <div className="min-w-0 space-y-1 border-l border-[var(--border-subtle)] pl-3">
+                      <div className="flex items-center justify-between gap-1 text-[10px]">
+                        <span className="inline-flex items-center gap-1 text-[var(--text-muted)]">
+                          <Layers className="w-3 h-3 shrink-0" />
+                          隧道配额
+                        </span>
+                        {maxTunnels > 0 ? (
+                          <span
+                            className={`font-mono-num font-medium ${
+                              tunnelFull
+                                ? 'text-[var(--status-err)]'
+                                : tunnelQuotaPct >= 80
+                                ? 'text-[var(--status-warn)]'
+                                : 'text-[var(--text-secondary)]'
+                            }`}
+                          >
+                            {tunnelFull ? '已满' : `${tunnelQuotaPct}%`}
+                          </span>
+                        ) : (
+                          <span className="text-[var(--text-muted)]">不限</span>
+                        )}
+                      </div>
+                      <div className="font-mono-num text-[11px] font-medium truncate">
+                        {tunnels.length}
+                        <span className="text-[var(--text-muted)] font-normal">
+                          {' / '}
+                          {maxTunnels > 0 ? `${maxTunnels} 条` : '不限'}
+                        </span>
+                      </div>
+                      {maxTunnels > 0 && (
+                        <div className="h-1 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                          <div
+                            className="h-full rounded-full transition-all duration-300"
+                            style={{
+                              width: `${tunnelQuotaPct}%`,
+                              backgroundColor:
+                                tunnelFull
+                                  ? 'var(--status-err)'
+                                  : tunnelQuotaPct >= 80
+                                  ? 'var(--status-warn)'
+                                  : 'var(--status-ok)',
+                            }}
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Bandwidth limit */}
+                    <div className="min-w-0 space-y-1 border-l border-[var(--border-subtle)] pl-3">
+                      <div className="flex items-center justify-between gap-1 text-[10px]">
+                        <span className="inline-flex items-center gap-1 text-[var(--text-muted)]">
+                          <Gauge className="w-3 h-3 shrink-0" />
+                          带宽上限
+                        </span>
+                        {maxBandwidthMbps <= 0 && (
+                          <span className="text-[var(--text-muted)]">不限</span>
+                        )}
+                      </div>
+                      <div className="font-mono-num text-[11px] font-medium truncate">
+                        {maxBandwidthMbps > 0 ? `${maxBandwidthMbps} Mbps` : '不限速'}
+                      </div>
+                      <div className="text-[10px] text-[var(--text-muted)] truncate">
+                        {maxBandwidthMbps > 0 ? '单隧道速率上限' : '未限制单隧道速率'}
+                      </div>
+                    </div>
+                  </div>
+                )}
               </section>
+
+              {engine.displaced && (
+                <div className="mt-3 px-3.5 py-2.5 rounded-xl border border-[var(--status-warn)]/35 bg-[var(--status-warn-bg)] text-[var(--status-warn)] flex items-center justify-between gap-3">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div className="text-[11.5px] leading-relaxed min-w-0">
+                      <span className="font-medium">该设备（#{engine.session.client_id}）已在其他实例建立连接</span>
+                      <span className="opacity-90">
+                        ，本机已停止自动重连以避免反复互踢。如需改由本机接管，请先关闭另一实例或点击右侧按钮。
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    onClick={handleReconnect}
+                    disabled={reconnecting}
+                    className="shrink-0 h-7 px-2.5 rounded-lg text-[11px] font-medium bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-subtle)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {reconnecting ? '连接中...' : '重新接管'}
+                  </button>
+                </div>
+              )}
+
+              {masterErr && (
+                <div className="mt-3 px-3.5 py-2.5 rounded-xl border border-[var(--status-err)]/35 bg-[var(--status-err-bg)] text-[var(--status-err)] flex items-center justify-between gap-3">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div className="text-[11.5px] leading-relaxed min-w-0">
+                      <span className="font-medium">无法拉取节点与隧道列表：</span>
+                      <span className="break-all">{masterErr.message}</span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      onClick={loadMasterData}
+                      className="h-7 px-2.5 rounded-lg text-[11px] font-medium bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-subtle)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer"
+                    >
+                      重试
+                    </button>
+                    {masterErr.needRelogin && (
+                      <button
+                        onClick={() => ipc?.logout().then(setEngine).catch(() => {})}
+                        className="h-7 px-2.5 rounded-lg text-[11px] font-medium bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)] transition-colors cursor-pointer"
+                      >
+                        重新登录
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* Toolbar */}
               <div className="mt-5 mb-2.5 flex items-center justify-between gap-2">
@@ -1194,7 +1465,8 @@ export default function App() {
                   <button
                     onClick={openCreate}
                     disabled={nodes.length === 0}
-                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-[11px] font-medium bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)] transition-colors cursor-pointer disabled:opacity-45"
+                    title={createDisabledReason}
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-[11px] font-medium bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:bg-[var(--accent-primary-hover)] transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     <Plus className="w-3.5 h-3.5" />
                     新建隧道
@@ -1208,14 +1480,25 @@ export default function App() {
                   <div className="w-11 h-11 mx-auto rounded-xl bg-[var(--bg-subtle)] text-[var(--text-muted)] flex items-center justify-center mb-3">
                     <Cable className="w-5 h-5" />
                   </div>
-                  <p className="text-[13px] font-medium">暂无账号隧道</p>
-                  <p className="text-[11px] text-[var(--text-muted)] mt-1 max-w-[320px] mx-auto leading-relaxed">
-                    点击「新建隧道」，或在 Web 控制台添加映射，改动会实时热更新到本机
+                  <p className="text-[13px] font-medium">
+                    {masterErr
+                      ? '未能加载账号隧道'
+                      : masterLoaded && nodes.length === 0
+                      ? '暂无可用节点'
+                      : '暂无账号隧道'}
+                  </p>
+                  <p className="text-[11px] text-[var(--text-muted)] mt-1 max-w-[340px] mx-auto leading-relaxed">
+                    {masterErr
+                      ? '请先点击上方「重试」或「重新登录」恢复与 Master 的接口通信'
+                      : masterLoaded && nodes.length === 0
+                      ? '当前账号下还没有可用节点，请先在 Master 管理面板添加节点或分配节点权限后再新建隧道'
+                      : '点击「新建隧道」，或在 Web 控制台添加映射，改动会实时热更新到本机'}
                   </p>
                   <button
                     onClick={openCreate}
                     disabled={nodes.length === 0}
-                    className="mt-4 inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer disabled:opacity-45"
+                    title={createDisabledReason}
+                    className="mt-4 inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-[11px] font-medium border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     <Plus className="w-3.5 h-3.5" />
                     新建隧道

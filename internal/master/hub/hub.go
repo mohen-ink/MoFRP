@@ -42,10 +42,26 @@ func newWSPeer(conn *websocket.Conn) *wsPeer {
 }
 
 func (p *wsPeer) Send(env *protocol.Envelope) error {
+	return p.SendWithTimeout(env, 10*time.Second)
+}
+
+func (p *wsPeer) SendWithTimeout(env *protocol.Envelope, timeout time.Duration) error {
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
-	_ = p.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	_ = p.conn.SetWriteDeadline(time.Now().Add(timeout))
 	return p.conn.WriteJSON(env)
+}
+
+func (p *wsPeer) SendCloseFrame(reason string, timeout time.Duration) {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	deadline := time.Now().Add(timeout)
+	_ = p.conn.SetWriteDeadline(deadline)
+	_ = p.conn.WriteControl(
+		websocket.CloseMessage,
+		websocket.FormatCloseMessage(websocket.CloseNormalClosure, reason),
+		deadline,
+	)
 }
 
 func (p *wsPeer) Close() {
@@ -257,9 +273,10 @@ func (h *Hub) ReplyToPeer(peer *wsPeer, reqID string, ok bool, errMsg string, da
 
 func (h *Hub) RegisterClient(clientID uint, ip string, conn *websocket.Conn) *wsPeer {
 	peer := newWSPeer(conn)
+	var old *wsPeer
 	h.mu.Lock()
-	if old, ok := h.clients[clientID]; ok {
-		old.Close()
+	if prev, ok := h.clients[clientID]; ok {
+		old = prev
 	}
 	if timer, ok := h.graceTimers[clientID]; ok {
 		timer.Stop()
@@ -267,6 +284,24 @@ func (h *Hub) RegisterClient(clientID uint, ip string, conn *websocket.Conn) *ws
 	}
 	h.clients[clientID] = peer
 	h.mu.Unlock()
+
+	if old != nil {
+		go func(prev *wsPeer) {
+			if env, err := protocol.NewEnvelope(protocol.TypeForceDisconnect, "", protocol.ForceDisconnectPayload{
+				Reason:   "same device connected from another session",
+				Revoked:  false,
+				Replaced: true,
+			}); err == nil {
+				_ = prev.SendWithTimeout(env, 2*time.Second)
+				prev.SendCloseFrame("replaced", time.Second)
+			}
+			select {
+			case <-prev.closed:
+			case <-time.After(100 * time.Millisecond):
+			}
+			prev.Close()
+		}(old)
+	}
 
 	if h.Callbacks.OnClientConnected != nil {
 		h.Callbacks.OnClientConnected(clientID, ip)

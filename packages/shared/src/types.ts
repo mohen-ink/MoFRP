@@ -210,8 +210,41 @@ export interface AuditLog {
   created_at: string;
 }
 
+export type TrafficRangePreset =
+  | '6h'
+  | '24h'
+  | 'today'
+  | '7d'
+  | '30d'
+  | 'this_month'
+  | '90d'
+  | 'custom';
+
+export interface DashboardQuery {
+  range?: TrafficRangePreset;
+  start?: string;
+  end?: string;
+  tz_offset?: number;
+}
+
+export interface TrafficRangeInfo {
+  preset: TrafficRangePreset;
+  start_ts: number;
+  end_ts: number;
+  granularity: 'hour' | 'day' | 'month';
+}
+
+export interface UserQuotaSummary {
+  max_tunnels: number;
+  used_tunnels: number;
+  max_bandwidth_mbps: number;
+  traffic_quota_bytes: number;
+  traffic_used_bytes: number;
+}
+
 export interface TrafficPoint {
   hour: string;
+  label?: string;
   ts: number;
   bytes_in: number;
   bytes_out: number;
@@ -224,9 +257,13 @@ export interface DashboardData {
   users_total: number;
   traffic_24h_in: number;
   traffic_24h_out: number;
+  traffic_range_in?: number;
+  traffic_range_out?: number;
+  traffic_range?: TrafficRangeInfo;
   traffic_series: TrafficPoint[];
   user_quota_bytes: number;
   user_used_bytes: number;
+  user_quota?: UserQuotaSummary;
 }
 
 export interface TunnelPayload {

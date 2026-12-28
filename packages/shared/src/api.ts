@@ -3,6 +3,7 @@ import type {
   Certificate,
   Client,
   DashboardData,
+  DashboardQuery,
   DNSProvider,
   DownloadItem,
   InviteCode,
@@ -22,12 +23,18 @@ export class ApiClient {
   constructor(
     private getBaseUrl: () => string,
     private getToken: () => string | null,
-    private onUnauthorized?: () => void
+    private onUnauthorized?: () => void,
+    private onRefreshToken?: () => Promise<string | null>
   ) {}
 
-  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  private async request<T>(
+    path: string,
+    init: RequestInit = {},
+    retried = false,
+    tokenOverride?: string | null
+  ): Promise<T> {
     const base = this.getBaseUrl().replace(/\/+$/, '');
-    const token = this.getToken();
+    const token = tokenOverride !== undefined ? tokenOverride : this.getToken();
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       ...(init.headers as Record<string, string>),
@@ -43,11 +50,19 @@ export class ApiClient {
     } catch {
       data = { error: text };
     }
+    if (resp.status === 401 && !retried && this.onRefreshToken) {
+      const refreshed = await this.onRefreshToken();
+      if (refreshed) {
+        return this.request<T>(path, init, true, refreshed);
+      }
+    }
     if (resp.status === 401 && this.onUnauthorized) {
       this.onUnauthorized();
     }
     if (!resp.ok) {
-      throw new Error(data?.error || `HTTP ${resp.status}`);
+      const err = new Error(data?.error || `HTTP ${resp.status}`) as Error & { status?: number };
+      err.status = resp.status;
+      throw err;
     }
     return data as T;
   }
@@ -88,8 +103,14 @@ export class ApiClient {
     });
   }
 
-  dashboard() {
-    return this.request<DashboardData>('/api/dashboard');
+  dashboard(query?: DashboardQuery) {
+    const qs = new URLSearchParams();
+    if (query?.range) qs.set('range', query.range);
+    if (query?.start) qs.set('start', query.start);
+    if (query?.end) qs.set('end', query.end);
+    if (typeof query?.tz_offset === 'number') qs.set('tz_offset', String(query.tz_offset));
+    const q = qs.toString();
+    return this.request<DashboardData>(`/api/dashboard${q ? `?${q}` : ''}`);
   }
 
   // Nodes

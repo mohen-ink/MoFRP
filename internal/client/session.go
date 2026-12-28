@@ -21,6 +21,106 @@ import (
 
 var ClientVersion = version.Version
 
+var (
+	ErrRefreshUnsupported = errors.New("master server does not support automatic token refresh")
+	ErrSessionRevoked     = errors.New("device session revoked or account disabled")
+)
+
+type RefreshResult struct {
+	JWTToken   string
+	Username   string
+	Role       string
+	DeviceName string
+}
+
+// JWTNeedsRefresh inspects a JWT's exp claim locally (without verifying signature)
+// and returns true if the token is missing, malformed, expired, or expiring within `within`.
+func JWTNeedsRefresh(jwtToken string, within time.Duration) bool {
+	parts := strings.Split(strings.TrimSpace(jwtToken), ".")
+	if len(parts) != 3 || parts[1] == "" {
+		return true
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return true
+	}
+	var claims struct {
+		Exp int64 `json:"exp"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil || claims.Exp <= 0 {
+		return true
+	}
+	return time.Until(time.Unix(claims.Exp, 0)) <= within
+}
+
+// RefreshClientJWT exchanges a valid revocable device_session_token for a fresh Master API JWT.
+func RefreshClientJWT(masterURL, deviceSessionToken string) (*RefreshResult, error) {
+	masterURL = strings.TrimRight(strings.TrimSpace(masterURL), "/")
+	if masterURL == "" || strings.TrimSpace(deviceSessionToken) == "" {
+		return nil, errors.New("master URL and device session token are required")
+	}
+	if !strings.HasPrefix(masterURL, "http://") && !strings.HasPrefix(masterURL, "https://") {
+		masterURL = "http://" + masterURL
+	}
+	body, _ := json.Marshal(map[string]string{
+		"device_session_token": deviceSessionToken,
+	})
+	httpClient := &http.Client{Timeout: 15 * time.Second}
+	resp, err := httpClient.Post(masterURL+"/api/auth/client-refresh", "application/json", bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("connect to master failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBytes, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		return nil, ErrRefreshUnsupported
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		var errObj struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(respBytes, &errObj)
+		if errObj.Error != "" {
+			return nil, fmt.Errorf("%w: %s", ErrSessionRevoked, errObj.Error)
+		}
+		return nil, ErrSessionRevoked
+	}
+	if resp.StatusCode != http.StatusOK {
+		var errObj struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(respBytes, &errObj)
+		if errObj.Error != "" {
+			return nil, errors.New(errObj.Error)
+		}
+		return nil, fmt.Errorf("refresh token failed: HTTP %d", resp.StatusCode)
+	}
+
+	var parsed struct {
+		JWTToken string `json:"jwt_token"`
+		User     struct {
+			Username string `json:"username"`
+			Role     string `json:"role"`
+		} `json:"user"`
+		Client struct {
+			Name string `json:"name"`
+		} `json:"client"`
+	}
+	if err := json.Unmarshal(respBytes, &parsed); err != nil {
+		return nil, fmt.Errorf("decode refresh response: %w", err)
+	}
+	if strings.TrimSpace(parsed.JWTToken) == "" {
+		return nil, errors.New("master returned empty jwt_token")
+	}
+	return &RefreshResult{
+		JWTToken:   parsed.JWTToken,
+		Username:   parsed.User.Username,
+		Role:       parsed.User.Role,
+		DeviceName: parsed.Client.Name,
+	}, nil
+}
+
 // Session holds the local revocable device session (never stores plaintext password or frpc.toml).
 type Session struct {
 	MasterURL          string `json:"master_url"`

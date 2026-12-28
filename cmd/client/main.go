@@ -127,8 +127,18 @@ func runHeadless(args []string) {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	<-sigCh
-	eng.Stop()
+	select {
+	case <-sigCh:
+		eng.Stop()
+	case <-eng.Done():
+		st := eng.State()
+		if st.Displaced {
+			log.Printf("[client] exiting: displaced by another instance of this device (%s)", st.DisplacedReason)
+		} else if !st.LoggedIn {
+			log.Printf("[client] exiting: device session was revoked by Master")
+		}
+		eng.Stop()
+	}
 }
 
 func cmdStatus(args []string) {
