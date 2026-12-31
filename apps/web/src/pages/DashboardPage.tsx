@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ResponsiveContainer,
   AreaChart,
@@ -50,10 +50,11 @@ function formatRangeTimestamp(ts: number, granularity: 'hour' | 'day' | 'month')
   return datePart;
 }
 
+const WS_REFRESH_INTERVAL_MS = 2500;
+
 export function DashboardPage() {
   const { api, user, wsTick } = useAuth();
   const [data, setData] = useState<DashboardData | null>(null);
-  const [loadingChart, setLoadingChart] = useState(false);
   const [rangePreset, setRangePreset] = useState<TrafficRangePreset>('24h');
 
   const defaultCustom = useMemo(() => {
@@ -72,6 +73,10 @@ export function DashboardPage() {
   const [rangeErr, setRangeErr] = useState('');
 
   const tzOffsetMinutes = useMemo(() => -new Date().getTimezoneOffset(), []);
+  const requestSeqRef = useRef(0);
+  const lastLoadAtRef = useRef(0);
+  const wsThrottleTimerRef = useRef<number | null>(null);
+  const prevWsTickRef = useRef(wsTick);
 
   const loadDashboard = useCallback(async () => {
     const query: DashboardQuery = {
@@ -83,21 +88,73 @@ export function DashboardPage() {
       query.start = appliedCustom.start;
       query.end = appliedCustom.end;
     }
-    setLoadingChart(true);
+    const seq = ++requestSeqRef.current;
+    lastLoadAtRef.current = Date.now();
     try {
       const res = await api.dashboard(query);
+      if (seq !== requestSeqRef.current) return;
       setData(res);
       setRangeErr('');
     } catch (e: any) {
+      if (seq !== requestSeqRef.current) return;
       setRangeErr(e?.message || '流量统计加载失败');
-    } finally {
-      setLoadingChart(false);
     }
   }, [api, rangePreset, appliedCustom, tzOffsetMinutes]);
 
+  const loadDashboardRef = useRef(loadDashboard);
+  loadDashboardRef.current = loadDashboard;
+
+  // Initial load & immediate reload when user changes time range
   useEffect(() => {
+    if (wsThrottleTimerRef.current !== null) {
+      window.clearTimeout(wsThrottleTimerRef.current);
+      wsThrottleTimerRef.current = null;
+    }
     loadDashboard();
-  }, [loadDashboard, wsTick]);
+  }, [loadDashboard]);
+
+  // Throttled silent refresh on WebSocket notifications
+  useEffect(() => {
+    if (wsTick === prevWsTickRef.current) return;
+    prevWsTickRef.current = wsTick;
+    if (document.hidden) return;
+
+    const elapsed = Date.now() - lastLoadAtRef.current;
+    if (elapsed >= WS_REFRESH_INTERVAL_MS) {
+      if (wsThrottleTimerRef.current !== null) {
+        window.clearTimeout(wsThrottleTimerRef.current);
+        wsThrottleTimerRef.current = null;
+      }
+      loadDashboardRef.current();
+      return;
+    }
+    if (wsThrottleTimerRef.current === null) {
+      wsThrottleTimerRef.current = window.setTimeout(() => {
+        wsThrottleTimerRef.current = null;
+        if (!document.hidden) {
+          loadDashboardRef.current();
+        }
+      }, WS_REFRESH_INTERVAL_MS - elapsed);
+    }
+  }, [wsTick]);
+
+  // Refresh when tab returns to foreground; clean up timers and invalidate in-flight requests on unmount
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (!document.hidden && Date.now() - lastLoadAtRef.current >= WS_REFRESH_INTERVAL_MS) {
+        loadDashboardRef.current();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (wsThrottleTimerRef.current !== null) {
+        window.clearTimeout(wsThrottleTimerRef.current);
+        wsThrottleTimerRef.current = null;
+      }
+      requestSeqRef.current += 1;
+    };
+  }, []);
 
   const handleSelectPreset = (key: TrafficRangePreset) => {
     setRangeErr('');
@@ -382,12 +439,7 @@ export function DashboardPage() {
         <div className="flex flex-col gap-3 mb-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <div className="flex items-center gap-2">
-                <h3 className="text-sm font-medium text-[var(--text-primary)]">流量趋势统计</h3>
-                {loadingChart && (
-                  <span className="text-[10.5px] text-[var(--text-muted)]">更新中...</span>
-                )}
-              </div>
+              <h3 className="text-sm font-medium text-[var(--text-primary)]">流量趋势统计</h3>
               <p className="text-[11px] text-[var(--text-muted)] mt-0.5 font-mono-num">
                 {GRANULARITY_LABEL[granularity]}
                 {rangeWindowText ? ` · ${rangeWindowText}` : ''}
